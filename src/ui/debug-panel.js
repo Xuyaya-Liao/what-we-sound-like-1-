@@ -94,7 +94,10 @@ export function createDebugPanel() {
 
   // D toggles the panel
   document.addEventListener("keydown", (event) => {
-    if (event.key === "d" || event.key === "D") panel.hidden = !panel.hidden;
+    if (event.key.toLowerCase() !== "d" || event.ctrlKey || event.metaKey || event.altKey) return;
+    const typing = event.composedPath().some(node =>
+      node instanceof HTMLElement && (node.isContentEditable || node.matches("input, textarea, select")));
+    if (!typing) panel.hidden = !panel.hidden;
   });
 
   // ---- What other code can call ----
@@ -207,13 +210,19 @@ export function createDebugPanel() {
       const level = Number.isFinite(round.levelDb) ? round.levelDb.toFixed(0) : "-∞";
       head.append(
         make("b", `#${round.index + 1}`),
-        ` ${round.startSec.toFixed(1)} s · ${level} dB · ${round.quiet ? "quiet" : "voice"} · prep ${round.prepMs} ms `,
+        ` ${round.startSec.toFixed(1)} s${round.endedBy === "pause" ? ` · ${round.seconds.toFixed(1)} s, ended at a pause` : ""} · ${level} dB · ${round.quiet ? "quiet" : "voice"} · prep ${round.prepMs} ms `,
       );
       const play = make("button", "▶");
       play.title = "Play this segment (48 kHz version)";
       play.onclick = round.onPlay;
       head.append(play);
       return addBlock(head, round.quiet);
+    },
+
+    addSemantic(text) {
+      const handle = addBlock(make("div", "semantic ", "round-head"));
+      handle.speech({ text, typed: true });
+      return handle;
     },
 
     // A typed sentence gets a block of its own, with the same handle as a round
@@ -274,9 +283,14 @@ export function createDebugPanel() {
       // What Whisper heard: the text, the language, how many seconds it listened to
       // (the last 10 s, or 5 s after a quiet round), how long it took.
       // ignored: the raw text, when it was thrown away as a hallucination.
-      speech({ text, language, seconds, ms, ignored, typed }) {
+      speech({ text, language, seconds, ms, ignored, typed, passes, waited }) {
         if (typed) return line(speechPart, `“${text}”`, "round-line wrap");
-        const timing = `heard ${Math.round(seconds)} s · Whisper ${ms} ms`;
+        // Since 2026-11-27 Whisper listens continuously: how many passes this round, the
+        // last one's time, and how long the round's end waited for it
+        const timing =
+          passes !== undefined
+            ? `${Math.round(seconds * 10) / 10} s · ${passes} Whisper pass${passes === 1 ? "" : "es"}, last ${ms} ms · waited ${waited} ms`
+            : `heard ${Math.round(seconds)} s · Whisper ${ms} ms`;
         if (ignored) return line(speechPart, `“${ignored}” ignored (Whisper hears this in noise) · ${timing}`, "round-line muted");
         if (!text) return line(speechPart, `nothing understood · ${timing}`, "round-line muted");
         line(speechPart, `“${text}” · ${language} · ${timing}`, "round-line wrap");

@@ -17,6 +17,19 @@ For security, browsers do not let a page opened by double-clicking (a `file://` 
 Use Chrome or Edge. Headphones are recommended, so the microphone doesn't pick up the
 nature sounds the piece plays.
 
+### Planned music input
+
+The artwork will open a custom music picker in a second tab. The picker will offer a
+limited search and playback interface using a catalogue that permits the intended
+use. The visitor returns to the artwork while the music keeps playing, clicks to
+connect the music tab, and confirms sharing tab audio in the browser. The artwork
+will feed that audio into its live input, with CLAP processing the music even when
+Whisper has no usable lyrics. If the catalogue permits direct access and analysis,
+an in-page picker could skip the browser sharing step.
+
+When music input is available, update the idle hint to “请正对麦克风说话或播放音乐以触发反馈”
+and “Speak directly into the microphone or play music to trigger a response.”
+
 ### Two screens (since 2026-11-20)
 
 The piece is shown on two displays (design: `DESIGN-two-screens.md`):
@@ -36,6 +49,31 @@ straight away.
 
 For development, or with only one display: <http://localhost:5510/?view=both> shows both
 screens side by side in one window. It combines with everything below (`?view=both&input=…`).
+
+### One window (since 2026-11-30)
+
+All HUD box borders, on both screens, are drawn at `hud.boxOpacity` (0.5), the gold one at
+`hud.chosenBoxOpacity` (0.75), turned down on 2026-11-30; the text inside keeps its own
+opacity (`drawBox`, `borderOpacity` in `src/views/hud-kit.js`).
+
+`index.html` now shows **both screens in one window** by default (`CONFIG.view: "both"`):
+the sound screen on the left, the semantic screen on the right, with no line between them.
+`?view=sound` brings back the sound screen alone, for two displays with `semantic.html`
+(above).
+
+Across the middle lies **the live input spectrum** (`src/views/bridge.js`, settings
+`bridge`), from the edge of the sound screen's vector ring to the edge of the semantic
+screen's ring of words, so the two circles are joined by the voice itself. It is one
+continuous strip, the lowest bands at the left end and the highest at the right; each band
+is a short vertical stroke above and below the line, as long as that band is loud right
+now. It fades out from the middle towards both ends (`fadePower`), so it melts into the
+two circles. It moves only on the engine's page while there is input; a replay has no raw
+samples, so it stays empty there.
+
+The two dark backgrounds measure the same (fixed 2026-11-30): until then the semantic
+screen's dark was lifted to a grey at the start of a visit, because the shader's colour
+inversion followed mismatch (0.25 before the first image) even where there was no image,
+and its scanlines were 1 px where the sound screen's CSS ones fade over a second pixel.
 
 ### The semantic screen (step 3, 2026-11-20)
 
@@ -85,7 +123,9 @@ replacing the old embedding HUD (code: `src/views/semantic/word-overlay.js`, set
 On black, from the centre out (code: `src/views/sound/`, settings: `soundScreen` in
 `src/config.js`):
 
-- **The live input spectrum**, a small ring that moves with every syllable.
+- **The live input spectrum**: a small ring at the very centre until 2026-11-30
+  (`soundScreen.showSpectrum`, now false). In the one-window layout it lies **across the
+  middle of the window** instead, joining the two screens (see "One window", above).
 - **The CLAP vector ring**: the exact 512 numbers the sound choice compared with the
   library this round (centered: how this voice differs from an average voice). One faint
   ray per dimension, pointing out where the voice is higher than usual on it, in where it
@@ -106,21 +146,24 @@ On black, from the centre out (code: `src/views/sound/`, settings: `soundScreen`
   The sound actually drawn, the one now playing, is **gold**, with its score and chance
   under it, and its box shows that sound live: its waveform across the middle over its
   spectrum as mirrored bars (an AnalyserNode on that one sound, after its fades, in
-  `src/audio/player.js`). In a replay no sound plays, so the box shows a flat line. Every other box and line is white → red by how badly its category fits the
-  image on the semantic screen right now.
-- **The chosen sound's own vector** (2026-11-24), so the visitor can see why it was chosen:
-  - a gold ring round the playing box, drawn exactly like the voice's ring (same
-    dimension order, same scale, both centered), but still: a library sound's vector never
-    changes, so only its rays breathe. It grows out of its bare circle when the sound is
-    chosen and fades with its round. The box keeps a little further out (and on screen)
-    to make room for it.
-  - the same shape as a faint dashed gold outline on the voice's ring, moving with the
-    voice ring's undulation. Where the white and the gold outlines bulge together, the
-    voice and the sound agree. The similarity is over all 512 dimensions, so the two
-    shapes are alike only in their broad bulges, never ray by ray.
-  - settings: `chosenRingReach`, `chosenRingGrowSeconds`, `compareOutline` (0 = no
-    outline). The engine sends the vector as `chosenVector` in the bus's `sound` message;
-    recordings made before 2026-11-24 don't have it, so their replays show neither.
+  `src/audio/player.js`). In a replay no sound plays, so the box shows a flat line. Every
+  other box and line is white → red by how badly its category fits the image on the
+  semantic screen right now.
+- **Under every box, faint, that sound's own CLAP vector** as a ring round it
+  (2026-11-30; `boxRing`, `alpha` 0.7 for the others; the chosen one's ring is as clear as
+  its box, `chosenAlpha` 1): drawn exactly like the voice's ring (same dimension order, same
+  scale, both centered), but still, since a library sound's vector never changes (only its
+  rays breathe). White → red like its box, gold for the chosen one, growing out of its bare
+  circle as the box appears (`ringGrowSeconds`). The vectors come from
+  `data/sound-vectors.json`, which the sound screen reads itself, so older replays show
+  them too. The small ones draw every third ray, to keep 15 rings cheap to draw. (For a few
+  hours on 2026-11-30 the boxes were replaced by these rings altogether; that version is
+  kept in the `what-we-sound-like(2)` folder.)
+- **The chosen sound's shape under the voice's ring**: a stationary dashed gold outline
+  (`compareOutline`, 0.60) that updates when the chosen sound changes. Where the white
+  and the gold outlines bulge together, the voice and
+  the sound agree. The similarity is over all 512 dimensions, so the two shapes are alike
+  only in their broad bulges, never ray by ray.
 
 **Why the dimensions are reordered.** CLAP's 512 numbers come in no particular order;
 drawn as given, every voice looked like the same random fuzz. `npm run build:ring`
@@ -153,23 +196,105 @@ later than before (Whisper's time). A round without words also no longer counts 
 sound choice (resting, freshness, the drifting average voice). Typed sentences always
 count as words.
 
-### Words on the ring sooner: the early look (2026-11-21)
+### Whisper listens continuously (2026-11-27)
 
-Without it, a word reached the semantic screen's ring only after its 5-second round had
-ended and Whisper had finished: up to 5 s + 1–3 s after it was said. Now, 2.5 s into each
-round (`speech.peekSeconds`), Whisper also hears the last round plus the part of this one
-collected so far, and any new words go onto the ring straight away. Only the ring: the
-nature sound and the image still change together at the end of the round, so the two
-screens stay in step. The round's own transcript starts at the same moment as the early
-look's, so the words already on the ring are recognised and not added twice
-(`repeatedAtStart` in `src/semantic/words.js`). The round's Whisper waits for an early look
-still running rather than skipping.
+Until now Whisper heard each 5-second round once, after it ended (plus an "early look"
+halfway through, 2026-11-21): a sentence reached the semantic screen's ring about when
+the visitor was already saying the next one. Now Whisper listens **continuously**
+(`src/semantic/speech-stream.js`, settings `speech.stream`):
 
-It is skipped while the screens are dark (the round's own words light them up), in a quiet
-stretch, and when Whisper runs on the processor ("base · CPU": too slow to do both; set
-`speech.peekOnCpu: true` to try anyway). The debug panel notes each one ("early look").
-New words also come in faster one after another (`semanticScreen.newWordSeconds` 0.18,
-was 0.35).
+- While someone speaks, Whisper hears the current sentence again about every second
+  (`stepSeconds`), from where it began (the "window") up to now.
+- A word goes onto the ring as soon as **two passes in a row agree on it** ("local
+  agreement"). The last word of a pass is often cut off mid-word or still changing, so it
+  waits for the next pass. Words therefore appear while they are being said, about 1–2 s
+  behind the voice on the graphics card.
+- A **pause** (`pauseSeconds`, 0.5 s) ends the sentence: if the last pass had not heard all of
+  it, one more pass; every remaining word goes on; the next sentence starts a fresh window.
+  Whisper hears whole sentences this way, not 5-second pieces cut at random, which also
+  makes it more accurate.
+- A sentence longer than `maxWindowSeconds` (12 s) is cut, keeping its last `keepSeconds`
+  to hear again; words heard twice that way are dropped (`dropRepeated`, built on
+  `repeatedAtStart` in `src/semantic/words.js`), also when the first is a scrap of a word.
+- **The rounds no longer wait for Whisper.** At the end of a round, `flush()` makes sure
+  everything said up to then has been through Whisper (at most one pass to wait for,
+  `flushWaitSeconds` at most). The round's words decide "were there words" (sound, dark
+  screen) as before. The label is chosen from the words of the last `listenSeconds` (10 s).
+  If the round ends mid-sentence, its last word may be cut in half: it waits for the next
+  window, which hears it again whole.
+- While the screens are dark, words are still heard (they are what lights the screens up)
+  but go onto the ring only when the round lights them, together with the image.
+- Silence never calls Whisper: a pass only runs once its window holds at least
+  `minSpeechSeconds` of speech.
+
+The debug panel shows, for each round, how many Whisper passes there were, how long the
+last one took, and how long the end of the round waited ("waited … ms").
+
+**Speech or room?** Both the stream and the early end of a round (below) need to tell
+speech from the room. A fixed threshold (`quietBelowDb`) failed in a noisy room (nature
+sounds leaking back from the speakers, a busy hall): everything counted as speech, so no
+pause was ever found. The voice gate (`createVoiceGate`, `src/audio/segmenter.js`) also
+follows the room's own level: it drops at once to any quieter moment and creeps up 1 dB a
+second, so a louder room is learnt within seconds (checked: a -42 dB room in about 8 s)
+while a voice, which always has quieter moments between words, can't pull it up to itself.
+
+**Whisper's accuracy** (2026-11-27):
+
+- The GPU Whisper's decoder (the part that writes the words) is now 16-bit instead of
+  4-bit (`speech.gpu.dtype`): noticeably fewer wrong words, for 72 MB more to download once.
+- Whisper may only choose among `semanticScreen.ringLanguages` (zh, en): noise is never
+  heard as Korean or Japanese any more, and a Mandarin sentence is not mistaken for
+  Cantonese or Japanese (`processors(languages)` in `src/workers/speech-worker.js`).
+- Chinese comes out in simplified characters (Whisper often writes traditional ones),
+  converted with opencc-js (`speech.simplifiedChinese`, `speech.openccUrl`).
+- A much more accurate model, large-v3-turbo (about 540 MB, each pass several times
+  slower), can be tried with `speech.useTurbo: true`. Not tested on the exhibition computer.
+
+### Rounds end at a pause: less waiting for sound and image (2026-11-27)
+
+Most of the wait between the end of a sentence and the new sound and image was the
+round itself: a sentence finished 1 s into a round still waited 4 s for the round to end,
+then for Whisper. Now a round also ends **early, about 0.6 s after the visitor stops
+speaking** (`src/audio/segmenter.js`, settings `roundEnd`), so a short sentence followed by
+a pause gets its sound and image about 2.5 s sooner on average. Both screens still change
+together: the round ends, and everything follows from it as before.
+
+A round ends early only if it is at least `minSeconds` (2.5) long, holds at least
+`speechSeconds` (0.4) of speech, ends with `pauseSeconds` (0.6) of quiet (speech and quiet
+as the voice gate above tells them apart), and CLAP is free, so ending early never makes the
+next round skip. Continuous speech and silence keep 5-s rounds, as before;
+`roundEnd.enabled: false` switches it off. The debug panel marks such rounds "ended at a
+pause".
+
+CLAP always hears the **last 5 s** up to the cut (after a short round it reaches back into
+the round before), as the library sounds and reference voices it is compared with had.
+
+Also: while the end of the round is still going through Whisper, the few sounds that could
+be drawn this round are already downloaded and decoded (`soundChooser.likely()`,
+`player.preload()`), so the chosen one starts at once. This changes nothing in which sound
+is chosen.
+
+### The dark screen looks the same on both screens (2026-11-27)
+
+The two screens' dark states used to differ: the semantic screen's shader drew a bluish
+base with a drifting noise, and its other layers (grain, vignette, the dissolve's glow, a
+dark disc behind the ring of words in a bluish (3, 6, 8)) were added on top of it. Now,
+where there is no image (`hasImage` in `src/views/semantic/shaders/image.frag`), the shader
+draws pure black with the sound screen's faint light scanlines (a 1 px line at 0.045
+every 4.5 px, see `#sound-screen::after` in `style.css`). The grain, vignette, the shader's
+own scanlines and the dissolve's glow apply only to the image, and the disc behind the
+words is pure black. Images look as before.
+
+### Association word demo
+
+Choose **Association demo** on the start screen, or open
+`index.html?replay=demos/semantic-association.json` and click **Play demo**. It uses
+two preset examples over project photos. No microphone, model download or API key
+is needed. This is a silent visual demo. Starting with **Begin** also shows
+association words after a spoken round has recognised words and selected an image.
+The local text model ranks short terms for that image category against the sentence
+and highlighted word. An optional OpenRouter answer, enabled with `?llm=on` and a key,
+can supply a word outside that list.
 
 ### Replay: tuning the screens without speaking
 
@@ -192,7 +317,7 @@ microphone in the debug panel's Microphone menu instead. Wired headphones avoid 
 The start screen downloads the three models (CLAP, Whisper, the text model) as soon as
 the page opens, and shows one bar for all of them, measured in bytes: about 580 MB on a
 computer that runs Whisper small on the GPU, about 250 MB with Whisper base on the CPU.
-**Begin** (and choosing a recording) only works once the bar is full and every model has
+**Begin** only works once the bar is full and every model has
 started; until then the button is greyed out. Only the first visit downloads; after that
 the browser keeps the models and the bar fills in a few seconds. For an exhibition, open
 the page once beforehand.
@@ -202,8 +327,8 @@ is still showing the old `index.html`: reload with Ctrl+Shift+R.
 
 ### Testing without speaking
 
-Click **Begin** to use the microphone, or choose a recording under it. For repeatable
-tests, put a recording in the address bar, and **Begin** plays that instead:
+Click **Begin** to use the microphone. To choose a local test recording, open the page with
+`?debug`. For repeatable tests, put a recording in the address bar, and **Begin** plays that instead:
 
 - <http://localhost:5510/?input=test-audio/en-water-storm.wav> (English, about 20 s)
 - <http://localhost:5510/?input=test-audio/zh-storm-water.wav> (Mandarin, about 20 s)
@@ -263,10 +388,9 @@ the same meaning path, without speaking.
 
 ### The meaning path, and two things to know about Whisper
 
-Every 5 seconds Whisper turns the last 10 seconds (the previous round and this one) into
-text in the language spoken, never translated. Hearing 10 s means a sentence cut in half at
-a round boundary is heard whole the next time; the price is that a sentence can show up in
-two rounds in a row. After a quiet round it hears only the new 5 s (`speech.listenSeconds`).
+Whisper turns speech into text in the language spoken, never translated. Since 2026-11-27 it
+listens continuously, sentence by sentence (see "Whisper listens continuously", above); each
+round's label is chosen from the words of the last 10 s (`speech.listenSeconds`).
 A multilingual text model (`paraphrase-multilingual-MiniLM`) then compares that text with
 each label's English name and description and picks the closest. This local answer is the
 fallback: in step 6 an LLM makes the choice, which can follow associations ("I like the
@@ -297,6 +421,13 @@ With the LLM on, each transcript is also sent to an LLM through OpenRouter
 answers with one label id. Its answer replaces the local one (`⇒` in the debug panel); if it
 fails, is too slow (4 s) or answers something that isn't a label, the local one stays.
 The prompt is in `src/semantic/llm-label.js`.
+
+With the LLM enabled and a key set, an additional short request links the final image category
+to the boxed word in context. The image appears first; the returned association is shown at
+the bend in the gold link. The word is an interpretation of the pairing. Replays include it
+when it was shown. When the LLM is off or its reply is unavailable, the local text model
+ranks the image category's preset words instead. If no word can be connected, the direct
+gold link remains usable.
 
 Thinking is switched off (`reasoning: "none"` in `src/config.js`). By default this model
 thinks before answering; with only 10 answer tokens it used them all on thinking and
@@ -522,7 +653,7 @@ what-we-sound-like/
 ├─ DESIGN-two-screens.md  The two-screen redesign: decisions and plan (in Chinese)
 ├─ src/                The website's program (runs in the browser)
 │  ├─ main.js          The engine: every part is plugged in from here; results go on the bus
-│  ├─ screens.js       Sets up index.html's screens (one, or both with ?view=both)
+│  ├─ screens.js       Sets up index.html's screens (both side by side, or the sound screen alone with ?view=sound)
 │  ├─ semantic-main.js Entry of semantic.html
 │  ├─ replay-main.js   Entry of index.html with ?replay=… (plays a recording into the screens)
 │  ├─ config.js        All adjustable settings (rhythm, model names…)
@@ -530,7 +661,8 @@ what-we-sound-like/
 │  ├─ session-stats.js Counts rounds, timings and skips for the debug panel's summary line
 │  ├─ credits.js       Fills the credits page
 │  ├─ audio/
-│  │  ├─ capture.js         Microphone or recording → one segment every 5 s
+│  │  ├─ capture.js         Microphone or recording → one round every 5 s, or earlier at a pause
+│  │  ├─ segmenter.js       Cuts the samples into rounds; tells speech from the room; testable in Node
 │  │  ├─ capture-worklet.js Runs on the audio thread, collects raw samples
 │  │  ├─ resample.js        Converts a segment to 48 kHz (CLAP) and 16 kHz (Whisper)
 │  │  ├─ player.js          Plays each chosen sound for 10 s with fades; layers overlap
@@ -539,6 +671,7 @@ what-we-sound-like/
 │  │  └─ sound-choice.js    Ranks library sounds against the voice, picks one (rest, bonus, draw)
 │  ├─ semantic/
 │  │  ├─ transcript.js      Tidies Whisper's text, drops phrases it hears in noise
+│  │  ├─ speech-stream.js   Whisper listening continuously: words settle as they are said
 │  │  ├─ words.js           Splits a transcript into words, skips repeats, keeps the ring of words
 │  │  └─ llm-label.js       Asks the LLM for a label: prompt, key, remembered answers
 │  ├─ image/
@@ -550,6 +683,7 @@ what-we-sound-like/
 │  │  ├─ match.js           The category × label table → a mismatch lookup
 │  │  └─ replay.js          Records what the screens were shown; plays it back
 │  ├─ views/
+│  │  ├─ bridge.js          The live input spectrum across the middle, between the two screens
 │  │  ├─ hud-kit.js         The HUD look both screens share: boxes, jitter, white → red, gold
 │  │  ├─ sound/
 │  │  │  ├─ sound-view.js          The sound screen: candidate boxes, their lines, the gold one

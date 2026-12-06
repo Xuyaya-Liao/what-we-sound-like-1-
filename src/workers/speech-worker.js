@@ -1,5 +1,4 @@
-// speech-worker.js: the "what we say" models, in their own Web Worker
-// (a second one, next to sound-worker.js, so both paths run at the same time).
+// speech-worker.js: entry point for the separate Whisper and text-model workers.
 //
 //   Whisper: the last 10 s of 16 kHz speech → text, in the language spoken (never
 //            translated), plus which language Whisper heard. "small" on the graphics
@@ -10,17 +9,19 @@
 //            finds the closest label. This is the fallback for the LLM (step 6).
 //
 // Messages it understands:
-//   { type: "load" }                → loads both models (sent right away) → { whisper }
+//   { type: "load" }             → loads the requested worker model → { whisper }
 //   { type: "labels", labels, soundCategories } → embeds every label once (sent when the
 //            label table is in); if soundCategories is also given, embeds those too and
 //            returns { matchMatrix }, comparing every sound category with every label (step 10)
-//   { type: "transcribe", samples } → { text, language, seconds, ms }
+//   { type: "transcribe", samples, languages } → { text, language, seconds, ms }
+//            (languages: which ones Whisper may choose from, e.g. ["zh", "en"]; none = any)
 //   { type: "label", text }         → { ranking: [{ id, score }…] best first, ms }
 //   { type: "words", words }        → { labels: [ids], scores: [[per label]…] one row per word, ms }
 
 import { CONFIG } from "../config.js";
 
-let loading; // the models, once loaded (a promise, so early calls share one download)
+const task = new URL(import.meta.url).searchParams.get("task");
+let loading;
 let labels; // [{ id, vector }] for every label
 
 function load() {
@@ -38,7 +39,8 @@ function load() {
 
     // Whisper on the graphics card if this computer can, otherwise on the processor
     async function loadBestWhisper() {
-      const choice = (await canUseGpu()) ? CONFIG.speech.gpu : CONFIG.speech.cpu;
+      const gpu = CONFIG.speech.useTurbo ? CONFIG.speech.gpuTurbo : CONFIG.speech.gpu;
+      const choice = (await canUseGpu()) ? gpu : CONFIG.speech.cpu;
       try {
         return { ...(await loadWhisper(tf, choice, progress)), name: choice.name };
       } catch (error) {
@@ -48,16 +50,16 @@ function load() {
       }
     }
 
-    // Both models download at the same time
-    const [whisperParts, embed] = await Promise.all([
-      loadBestWhisper(),
-      tf.pipeline("feature-extraction", CONFIG.models.fallbackText, {
-        device: "wasm",
-        dtype: "q8",
-        progress_callback: progress("Text model"),
-      }),
-    ]);
-    return { tf, ...whisperParts, embed, start: whisperStart(tf, whisperParts.whisper.generation_config) };
+    if (task === "transcribe") {
+      const whisperParts = await loadBestWhisper();
+      return { tf, ...whisperParts, start: whisperStart(tf, whisperParts.whisper.generation_config) };
+    }
+    const embed = await tf.pipeline("feature-extraction", CONFIG.models.fallbackText, {
+      device: "wasm",
+      dtype: "q8",
+      progress_callback: progress("Text model"),
+    });
+    return { embed };
   })();
   loading.catch(() => {
     loading = undefined; // if loading fails (e.g. no internet), the next call tries again
@@ -109,6 +111,9 @@ async function canUseGpu() {
 // Whisper in three parts: the processor turns sound into a spectrogram (a picture
 // of frequencies over time), the model turns that into word pieces (tokens),
 // and the tokenizer turns tokens back into text.
+// It is then run once on a second of silence: the very first run is several times
+// slower than the rest (the graphics card prepares its programs), and that first
+// run used to be the first visitor's first sentence (2026-11-27).
 async function loadWhisper(tf, choice, progress) {
   const [processor, tokenizer, whisper] = await Promise.all([
     tf.AutoProcessor.from_pretrained(choice.model),
@@ -119,6 +124,12 @@ async function loadWhisper(tf, choice, progress) {
       progress_callback: progress("Whisper", choice.dtype),
     }),
   ]);
+  try {
+    const inputs = await processor(new Float32Array(CONFIG.speechSampleRate));
+    await whisper.generate({ ...inputs, max_new_tokens: 4 });
+  } catch (error) {
+    console.warn("Whisper's warm-up run failed (it will just be slower the first time):", error);
+  }
   return { processor, tokenizer, whisper };
 }
 
@@ -133,22 +144,28 @@ async function loadWhisper(tf, choice, progress) {
 // with a "logits processor" (it sees the score of every possible next token, and may
 // change them before Whisper picks one):
 //   1st choice: only language tokens allowed → Whisper picks the language it hears
+//               (since 2026-11-27 only among `languages`, e.g. zh and en, if given)
 //   2nd choice: forced to <|transcribe|>      → never translate
 //   3rd choice: forced to <|notimestamps|>
 //   after that: untouched                     → Whisper writes the text
 function whisperStart(tf, config) {
-  const languageIds = Object.values(config.lang_to_id);
+  const allLanguageIds = Object.values(config.lang_to_id);
   const idToLanguage = new Map(Object.entries(config.lang_to_id).map(([token, id]) => [id, token.slice(2, -2)]));
 
   class LetWhisperChooseLanguage extends tf.LogitsProcessor {
+    constructor(languageIds) {
+      super();
+      this.languageIds = languageIds;
+    }
+
     _call(inputIds, logits) {
       for (let i = 0; i < inputIds.length; i++) {
         const scores = logits[i].data;
         const step = inputIds[i].length; // tokens so far, including <|startoftranscript|>
         if (step === 1) {
-          const kept = languageIds.map((id) => scores[id]);
+          const kept = this.languageIds.map((id) => scores[id]);
           scores.fill(-Infinity);
-          languageIds.forEach((id, k) => (scores[id] = kept[k]));
+          this.languageIds.forEach((id, k) => (scores[id] = kept[k]));
         } else if (step === 2) {
           scores.fill(-Infinity);
           scores[config.task_to_id.transcribe] = 0;
@@ -163,13 +180,25 @@ function whisperStart(tf, config) {
 
   return {
     startToken: config.decoder_start_token_id,
-    processors() {
+    // languages: Whisper's codes ("zh", "en"…) it may choose from; none = any
+    processors(languages = []) {
+      const chosen = languages.map((code) => config.lang_to_id[`<|${code}|>`]).filter((id) => id !== undefined);
       const list = new tf.LogitsProcessorList();
-      list.push(new LetWhisperChooseLanguage());
+      list.push(new LetWhisperChooseLanguage(chosen.length ? chosen : allLanguageIds));
       return list;
     },
     languageOf: (tokens) => idToLanguage.get(tokens[1]) ?? "?",
   };
+}
+
+// Whisper often writes Mandarin in traditional characters; turned into simplified ones
+// (opencc-js, loaded the first time it is needed). If it can't be loaded, the text
+// stays as Whisper wrote it.
+let convertChinese=text=>text;
+if (task === "transcribe" && CONFIG.speech.simplifiedChinese) {
+  import(CONFIG.speech.openccUrl)
+    .then(module=>{convertChinese=module.Converter({from:"tw",to:"cn"});})
+    .catch(error=>console.warn("Chinese conversion unavailable:",error));
 }
 
 // One sentence (or several) → unit vectors, as plain lists of numbers
@@ -247,18 +276,40 @@ self.onmessage = async ({ data }) => {
     if (data.type === "transcribe") {
       const started = performance.now();
       const inputs = await models.processor(data.samples);
+      let draft = "";
+      let languageToken;
+      let lastPartialAt = -Infinity;
+      const streamer = new models.tf.TextStreamer(models.tokenizer, {
+        skip_prompt: true,
+        token_callback_function(tokens) {
+          languageToken ??= Number(tokens[0]);
+        },
+        callback_function(piece) {
+          draft += piece;
+          const now = performance.now();
+          if (!draft.trim() || now - lastPartialAt < 75) return;
+          const language = models.start.languageOf([0, languageToken]);
+          if (language === "?") return;
+          lastPartialAt = now;
+          const text = language === "zh" ? convertChinese(draft) : draft;
+          self.postMessage({ id: data.id, type: "partial", result: { text, language } });
+        },
+      });
       const output = await models.whisper.generate({
         ...inputs,
+        streamer,
         decoder_input_ids: [models.start.startToken], // start with <|startoftranscript|> only…
-        logits_processor: models.start.processors(), // …and let Whisper choose the language (see above)
+        logits_processor: models.start.processors(data.languages), // …and let Whisper choose the language (see above)
         max_new_tokens: 96,
       });
       const tokens = output.tolist()[0].map(Number);
-      const text = models.tokenizer.decode(tokens, { skip_special_tokens: true }).trim();
+      const language = models.start.languageOf(tokens);
+      let text = models.tokenizer.decode(tokens, { skip_special_tokens: true }).trim();
+      if (language === "zh") text = convertChinese(text);
       result = {
         text,
-        language: models.start.languageOf(tokens),
-        seconds: data.samples.length / CONFIG.speechSampleRate, // how much it heard: 5 or 10 s
+        language,
+        seconds: data.samples.length / CONFIG.speechSampleRate, // how much it heard
         ms: Math.round(performance.now() - started),
       };
     }
@@ -275,6 +326,19 @@ self.onmessage = async ({ data }) => {
         scores: vectors.map((vector) => labels.map((label) => similarity(vector, label.vector))),
         ms: Math.round(performance.now() - started),
       };
+    }
+
+    if (data.type === "association") {
+      const { text, selectedWord, candidates } = data;
+      const [sentenceVector, wordVector, ...termVectors] = await embedTexts(models.embed, [text, selectedWord, ...candidates]);
+      let best = -Infinity;
+      for (let i = 0; i < termVectors.length; i++) {
+        const score = 0.65 * similarity(wordVector, termVectors[i]) + 0.35 * similarity(sentenceVector, termVectors[i]);
+        if (score > best) {
+          best = score;
+          result.term = candidates[i];
+        }
+      }
     }
 
     if (data.type === "label") {

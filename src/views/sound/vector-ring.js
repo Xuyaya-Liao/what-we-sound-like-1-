@@ -146,11 +146,13 @@ export function createVectorRing(layout) {
   return {
     shapeOf: (vector) => (vector?.length === count ? shapeOf(vector) : undefined),
 
-    // A shape that never changes (the chosen sound's), drawn in gold round (0, 0):
-    // faint raw rays that breathe, a soft band and the smoothed outline. `grow` 0–1
-    // draws it out from the bare circle; `alpha` is its overall opacity.
-    drawFixed(ctx, now, shape, radius, reach, { alpha = 1, grow = 1, colour }) {
-      if (!shape || alpha <= 0.005) return;
+    // A shape that never changes (a library sound's), drawn round (0, 0): faint raw
+    // rays that breathe, a soft band and the smoothed outline. `grow` 0–1 draws it out
+    // from the bare circle; `alpha` is its overall opacity; colour(a) its colour.
+    // detail "light" (2026-11-30, for the many small candidate rings): every third ray,
+    // breathing in four interleaved groups, drawn as four paths instead of 512 lines.
+    drawFixed(ctx, now, shape, radius, reach, { alpha = 1, grow = 1, colour, detail = "full", glow = false }) {
+      if (alpha <= 0.005) return;
       const t = now / 1000;
       const length = reach * grow;
       ctx.save();
@@ -161,24 +163,45 @@ export function createVectorRing(layout) {
       ctx.beginPath();
       ctx.arc(0, 0, radius, 0, 2 * Math.PI);
       ctx.stroke();
-      ctx.lineWidth = 1;
-      for (let k = 0; k < count; k++) {
-        const value = shape.raw[k];
-        const strength = value > 0 ? 0.12 + 0.28 * Math.min(1, value) : 0.06 + 0.12 * Math.min(1, -value);
-        ctx.globalAlpha = strength * breathing(k, t) * alpha;
-        ctx.beginPath();
-        ctx.moveTo(cos[k] * radius, sin[k] * radius);
-        ctx.lineTo(cos[k] * (radius + value * length), sin[k] * (radius + value * length));
-        ctx.stroke();
+      if (!shape) {
+        ctx.restore();
+        return;
+      }
+      if (detail === "light") {
+        for (let group = 0; group < 4; group++) {
+          ctx.globalAlpha = 0.3 * breathing(group * 37, t) * alpha;
+          ctx.beginPath();
+          for (let k = group * 3; k < count; k += 12) {
+            const value = shape.raw[k];
+            ctx.moveTo(cos[k] * radius, sin[k] * radius);
+            ctx.lineTo(cos[k] * (radius + value * length), sin[k] * (radius + value * length));
+          }
+          ctx.stroke();
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const value = shape.raw[k];
+          const strength = value > 0 ? 0.12 + 0.28 * Math.min(1, value) : 0.06 + 0.12 * Math.min(1, -value);
+          ctx.globalAlpha = strength * breathing(k, t) * alpha;
+          ctx.beginPath();
+          ctx.moveTo(cos[k] * radius, sin[k] * radius);
+          ctx.lineTo(cos[k] * (radius + value * length), sin[k] * (radius + value * length));
+          ctx.stroke();
+        }
       }
       ctx.fillStyle = colour(1);
       ctx.globalAlpha = 0.05 * alpha;
       outlinePath(ctx, shape.smooth, radius, length);
       ctx.arc(0, 0, radius, 0, 2 * Math.PI, true);
       ctx.fill("evenodd");
-      ctx.globalAlpha = 0.6 * alpha;
-      ctx.lineWidth = 1.1;
+      ctx.globalAlpha = (detail === "light" ? 0.84 : 0.8) * alpha;
+      ctx.lineWidth = detail === "light" ? 0.9 : 1.3;
+      if (glow) {
+        ctx.shadowColor = colour(0.7);
+        ctx.shadowBlur = 6;
+      }
       outlinePath(ctx, shape.smooth, radius, length);
+      ctx.closePath();
       ctx.stroke();
       ctx.restore();
     },
@@ -219,8 +242,8 @@ export function createVectorRing(layout) {
 
     // radius, reach: in pixels. Returns the ring's outer edge (radius + its longest
     // outward ray), so the candidate boxes can keep clear of it.
-    // compare: { shape, alpha, colour } — the chosen sound's shape, drawn over the
-    // voice's as a dashed outline that moves with the same undulation (optional)
+    // compare: { shape, alpha, colour } — the chosen sound's shape, drawn under the
+    // voice's as a stationary dashed outline (optional)
     draw(ctx, now, radius, reach, { compare } = {}) {
       // The morph: from the old shape to the new over morphSeconds, easing in and out
       const progress = Math.min(1, Math.max(0, (now - arrivedAt) / (settings.morphSeconds * 1000)));
@@ -260,6 +283,18 @@ export function createVectorRing(layout) {
       ctx.beginPath();
       ctx.arc(0, 0, radius, 0, 2 * Math.PI);
       ctx.stroke();
+
+      // The chosen sound is a fixed reference beneath the animated voice.
+      if (compare?.shape && compare.alpha > 0.005) {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = compare.colour(1);
+        ctx.globalAlpha = compare.alpha;
+        ctx.lineWidth = 1.2;
+        outlinePath(ctx, compare.shape.smooth, radius, reach);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "#fff";
+      }
       if (!has || presence < 0.01) {
         ctx.restore();
         return radius;
@@ -303,23 +338,10 @@ export function createVectorRing(layout) {
       outline(ctx, smoothShown, radius, shapeReach);
       ctx.stroke();
       for (let k = 0; k < count; k++) outer = Math.max(outer, radius + (smoothShown[k] + drift[k]) * shapeReach);
-
-      // The chosen sound's shape, over the voice's: thin, dashed, gold
-      if (compare?.shape && compare.alpha > 0.005) {
-        ctx.shadowBlur = 0;
-        ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = compare.colour(1);
-        ctx.globalAlpha = compare.alpha * presence;
-        ctx.lineWidth = 1.2;
-        outline(ctx, compare.shape.smooth, radius, shapeReach);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
       ctx.restore();
       return outer;
 
-      // Every outline (current, ghosts, the chosen sound's) carries the same
-      // undulation, so they move together and stay comparable
+      // The current voice and its ghosts carry the same undulation.
       function outline(context, values, base, length) {
         outlinePath(context, values, base, length, drift);
       }

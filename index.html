@@ -1,35 +1,46 @@
 <!doctype html>
 <!--
-  index.html: the entry point of the website, and the SOUND screen ("how we say it").
+  index.html: the entry point of the website: both screens, side by side in one window.
   This is the first file the browser reads. It only does three things:
     1. Load the styles (style.css) and the libraries we use (p5.js)
     2. Lay out the basic page elements (the screens, the start screen)
     3. Load our own program (src/main.js)
   This page is also the "engine": it listens, runs the models and plays the nature
-  sounds. The SEMANTIC screen ("what we say") is semantic.html, opened in a second
-  window on the second display; it follows this page by itself (src/shared/bus.js).
-  With ?view=both, both screens are shown side by side in this one window.
-  See DESIGN-two-screens.md.
+  sounds. Since 2026-11-30 it shows the SOUND screen ("how we say it") on the left and the
+  SEMANTIC screen ("what we say") on the right, joined by the live input spectrum across
+  the middle (CONFIG.view). With ?view=sound it shows the sound screen alone, and the
+  semantic screen is semantic.html, in a second window on a second display; it follows
+  this page by itself (src/shared/bus.js). See DESIGN-two-screens.md.
 -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>What We Sound Like · sound</title>
+  <title>What We Sound Like</title>
   <link rel="stylesheet" href="./style.css">
 
-  <!-- p5.js draws the semantic screen's image (needed here only for ?view=both).
+  <!-- p5.js draws the semantic screen's image.
        It is loaded from a CDN (a public library host). The version (2.3.4) is
        pinned, the same one the demo used, so an automatic library update can
        never change how the piece looks. -->
   <script src="https://cdn.jsdelivr.net/npm/p5@2.3.4/lib/p5.min.js"></script>
 </head>
 <body>
-  <!-- The screens fill the window, on the bottom layer. The semantic one only
-       appears with ?view=both (then the two share the window, side by side). -->
+  <!-- The screens fill the window, on the bottom layer: the sound screen on the left,
+       the semantic screen on the right (hidden with ?view=sound). -->
   <div id="screens">
     <div id="sound-screen" class="screen"></div>
     <div id="semantic-screen" class="screen" hidden></div>
+  </div>
+  <p id="artwork-hint" class="idle-hint idle-hint-top" hidden>
+    <span lang="zh-Hans">您可以说任何想说的话，或者朗读旁边准备好的内容，或点击左下角尝试播放带有歌词的音乐。</span>
+    <span lang="en">You can say anything you like, read aloud from the material beside you, or click in the lower-left corner to try playing music with lyrics.</span>
+  </p>
+  <div id="idle-hint" role="status" hidden>
+    <p class="idle-hint idle-hint-bottom">
+      <span lang="zh-Hans">请正对麦克风说话以触发反馈。您可能需要等待一段时间。</span>
+      <span lang="en">Speak directly into the microphone to trigger a response. You may need to wait a little.</span>
+    </p>
   </div>
 
   <!-- Start screen, layered on top of the screens.
@@ -39,21 +50,21 @@
        Begin and the file input stay disabled until the loading bar is full:
        every model has to be downloaded and started first (src/main.js). -->
   <main id="start-screen">
-    <p class="eyebrow">ML FOR ARTISTS AND DESIGNERS</p>
     <h1>What We Sound Like,<br>What We Say</h1>
-    <p class="subtitle">One voice, heard two ways: how it sounds, and what it says.</p>
     <button id="start-button" type="button" disabled>Begin</button>
-    <label class="choose-recording">or use a recording instead of the microphone
+    <label class="choose-recording" hidden>
       <input id="recording-input" type="file" accept="audio/*" disabled>
+      <span>Choose recording</span>
     </label>
     <div id="loading" class="loading" role="progressbar" aria-label="Loading the models"
          aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
       <div id="loading-fill" class="loading-fill"></div>
     </div>
-    <p id="status" role="status">Loading…</p>
+    <p id="status" role="status" hidden></p>
     <p class="small-link">
       <a href="./semantic.html" target="wwsl-semantic">Open the semantic screen</a> ·
-      <a href="./credits.html">Library and credits</a>
+      <a href="./credits.html">Library and credits</a> ·
+      <a id="association-demo-link" href="./index.html?replay=demos/semantic-association.json">Association demo</a>
     </p>
   </main>
 

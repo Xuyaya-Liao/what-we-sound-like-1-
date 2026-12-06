@@ -23,12 +23,14 @@
 import { CONFIG } from "./config.js";
 import { loadLibrary, loadSoundCategories } from "./library.js";
 import { listMicrophones, NO_SIGNAL_DB, startCapture } from "./audio/capture.js";
-import { prepareSegment, resample } from "./audio/resample.js";
+import { resample } from "./audio/resample.js";
 import { createPlayer } from "./audio/player.js";
 import { createSoundChooser, loadSoundVectors } from "./sound/sound-choice.js";
 import { cleanTranscript } from "./semantic/transcript.js";
-import { createWordRing } from "./semantic/words.js";
+import { closestWordSlot, normalizeWord, splitWords, createWordRing, joinWords } from "./semantic/words.js";
+import { createSpeechStream } from "./semantic/speech-stream.js";
 import { apiKey, createLlmLabeller, llmSwitchedOn } from "./semantic/llm-label.js";
+import { associationCandidates } from "./semantic/association-words.js";
 import { createImageChooser } from "./image/image-choice.js";
 import { createWorkerClient } from "./workers/worker-client.js";
 import { createDebugPanel } from "./ui/debug-panel.js";
@@ -38,10 +40,87 @@ import { createMatchLookup } from "./shared/match.js";
 import { createReplayRecorder } from "./shared/replay.js";
 import { setupScreens } from "./screens.js";
 
+import { mountAppleMusic } from "./ui/apple-music.js";
+import { requestTabAudio } from "./audio/tab-input.js";
+
+let sharingTab = false;
+let sharedSession;
+let connecting;
+let musicTimeout;
+let generation = 0;
+let musicInput = false;
+let returnDevice;
+let resumeMic = false;
+
+function startMusicTimer(epoch) {
+  clearTimeout(musicTimeout);
+  musicTimeout = setTimeout(() => {
+    if (epoch === generation) finishMusic();
+  }, CONFIG.musicSeconds * 1000);
+}
+
+function releaseSession() {
+  const stream = sharedSession;
+  sharedSession = undefined;
+  stream?.getTracks().forEach(track => track.stop());
+}
+
+function disconnectSession() {
+  releaseSession();
+  applePicker.disconnected();
+  if (sharingTab) finishMusic();
+}
+
+window.addEventListener("pagehide", releaseSession);
+const applePicker = mountAppleMusic({
+  connected() {
+    return sharedSession?.getAudioTracks().some(track => track.readyState === "live") ?? false;
+  },
+  async connect() {
+    if (this.connected()) return;
+    if (connecting) return connecting;
+
+    let handle;
+    if (navigator.mediaDevices?.setCaptureHandleConfig) {
+      handle = crypto.randomUUID();
+      navigator.mediaDevices.setCaptureHandleConfig({ handle, permittedOrigins: [location.origin] });
+    }
+    connecting = requestTabAudio(undefined, true, handle).then(stream => {
+      releaseSession();
+      sharedSession = stream;
+      for (const track of stream.getTracks()) {
+        track.addEventListener("ended", () => {
+          if (sharedSession === stream) disconnectSession();
+        }, { once: true });
+      }
+    }).finally(() => { connecting = undefined; });
+    return connecting;
+  },
+  async play() {
+    if (!this.connected()) throw Error("请重新共享标签页音频。");
+    const ready = await begin(undefined, undefined, true, sharedSession.clone());
+    if (!ready) throw Error("作品未收到歌曲音轨，请重新连接。");
+  },
+  finish: finishMusic,
+});
+
 const startScreen = document.getElementById("start-screen");
 const startButton = document.getElementById("start-button");
 const recordingInput = document.getElementById("recording-input");
+if (new URLSearchParams(location.search).has("debug")) recordingInput.closest("label").hidden = false;
+
+document.addEventListener("keydown", event => {
+  if (!startScreen.hidden || event.defaultPrevented || event.repeat || event.ctrlKey || event.altKey ||
+      event.metaKey || event.key.toLowerCase() !== "f" || !document.fullscreenEnabled || document.fullscreenElement) return;
+  const editing = event.composedPath().some(node =>
+    node instanceof HTMLElement && (node.isContentEditable || node.matches("input, textarea, select")));
+  if (editing) return;
+  event.preventDefault();
+  document.documentElement.requestFullscreen().catch(() => {});
+});
 const statusLine = document.getElementById("status");
+const artworkHint = document.getElementById("artwork-hint");
+const idleHint = document.getElementById("idle-hint");
 const debug = createDebugPanel();
 const stats = createSessionStats(); // rounds, timings, skips (step 8)
 const showStats = () => debug.setStats(stats.summary());
@@ -120,16 +199,70 @@ let silentRounds = 0; // microphone rounds in a row with no signal at all
 let soundChooser; // picks the nature sound, once the vectors are loaded
 let llm; // asks the LLM for a label (step 6); stays undefined while the LLM is off
 let imageChooser; // picks the image for a label (step 7)
-let soundBusy = false; // true while CLAP is working on a segment
-let speechBusy = false; // true while Whisper is working on a segment
-let previousSpeech; // the last round's 16 kHz samples, so Whisper can hear 10 s (step 5)
-let whisperOnGpu = false; // set once Whisper has loaded: the early look (onPeek) needs the speed
-let peekRun; // the early look's Whisper, while it runs: the round's own Whisper waits for it
-let latestRound; // the debug panel's block of the latest round, for the early look's notes
+let soundTask; // the CLAP request currently in progress
+let speech; // Whisper listening continuously (src/semantic/speech-stream.js), from Begin on
+let roundWords = []; // words settled since the last round ended: { text, language }
+let recentWords = []; // words settled lately, for the label: { text, time }
+let roundPasses = { count: 0, ms: 0 }; // Whisper passes since the last round ended (debug panel)
+let deferredLastRound = false; // the last round's words were carried over to this one (wordsOfRound)
+let ringQueue = Promise.resolve(); // words go onto the ring one batch after another, in order
+let imageAssociationRound; // identifies the image that can still receive an association
+let meaningResolved = 0;
+let semRevision = 0;
+let draftWords = [];
+let draftLanguage = "";
+let quietSpeechRounds = 0;
+let idleSample = 0;
+let wakeNeedsRound = false;
+let wakeSpeech;
+let newestSpeechRound = -1;
+let speechMeaningTimer;
+let activeMeaningRevision;
+let pendingSpeechMeaning;
+let lastProvisionalMeaning;
+// The two views run their own original fades. The live spectrum keeps listening.
+function enterSpeechIdle(endSample) {
+  if (speechIdle) return;
+  speechIdle = true;
+  idleSample = endSample;
+  wakeNeedsRound = true;
+  wakeSpeech = undefined;
+  clearTimeout(speechMeaningTimer);
+  speechMeaningTimer = undefined;
+  pendingSpeechMeaning = undefined;
+  draftWords = [];
+  ++semRevision;
+  ++latestMeaning;
+  imageAssociationRound = undefined;
+  wordRing.reset({ keepCursor: true });
+  recentWords = [];
+  roundWords = [];
+  Object.assign(live, {
+    said: "",
+    label: undefined,
+    image: undefined,
+    soundCategory: undefined,
+    soundId: undefined,
+    soundCandidates: undefined,
+    labelCandidates: undefined,
+    mismatch: 0.25,
+  });
+  player?.stop();
+  player?.setMismatch(live.mismatch);
+  debug.setNowPlaying(undefined);
+  publish("dark");
+  idleHint.classList.add("is-idle");
+}
+
+function wakeScene() {
+  quietSpeechRounds = 0;
+  speechIdle = false;
+  idleHint.classList.remove("is-idle");
+}
+
 let latestMeaning = 0; // numbers each sentence being understood, so an old one can't override a newer one (step 8)
 const wordRing = createWordRing(CONFIG.semanticScreen.wordSlots); // the semantic screen's ring of words
-let roundsWithoutWords = 0; // rounds in a row with no words (see noWords)
-let dark = true; // the screens are dark: nothing said yet, or not for a while
+let speechIdle = false;
 
 // ---- The two screens (two-screen redesign, see DESIGN-two-screens.md) ----
 // This page is the engine and the sound screen. The semantic screen is
@@ -184,6 +317,7 @@ function showLoading() {
   if (loadingFailed) {
     loadingBar.hidden = true;
     statusLine.textContent = `Could not load: ${loadingFailed}. Check the internet connection and reload the page.`;
+    statusLine.hidden = false;
     return;
   }
 
@@ -194,17 +328,14 @@ function showLoading() {
     loadingBar.hidden = true;
     startButton.disabled = false;
     recordingInput.disabled = false;
-    statusLine.textContent = testRecording ? `Ready · test input: ${testRecording}` : "Ready.";
+    statusLine.hidden = true;
     return;
   }
 
   // Each model tells its size once its download starts. Until all three have,
   // the total isn't known yet, and a percentage would jump around.
   const sizes = Object.values(downloads);
-  if (sizes.length < Object.keys(modelState).length) {
-    statusLine.textContent = "Loading…";
-    return;
-  }
+  if (sizes.length < Object.keys(modelState).length) return;
   const loaded = sizes.reduce((sum, size) => sum + size.loaded, 0);
   const total = sizes.reduce((sum, size) => sum + size.total, 0);
   // Never show 100% before Begin works (after downloading, the models still have to
@@ -212,12 +343,6 @@ function showLoading() {
   shownPercent = Math.max(shownPercent, Math.min(99, (100 * loaded) / total));
   loadingFill.style.width = `${shownPercent}%`;
   loadingBar.setAttribute("aria-valuenow", Math.round(shownPercent));
-
-  const megabytes = (bytes) => Math.round(bytes / 1e6);
-  statusLine.textContent =
-    loaded < total
-      ? `Loading the listening models · ${megabytes(loaded)} of ${megabytes(total)} MB`
-      : "Starting the models…";
 }
 let shownPercent = 0; // how full the bar is
 
@@ -231,7 +356,8 @@ const onProgress = ({ model, progress, loaded, total }) => {
 const testRecording = new URLSearchParams(location.search).get("input");
 showModels();
 
-const soundModel = createWorkerClient(new URL("./workers/sound-worker.js", import.meta.url), { onProgress });
+const soundModelURL = new URL("./workers/sound-worker.js", import.meta.url);
+let soundModel = createWorkerClient(soundModelURL, { onProgress });
 soundModel
   .call("load")
   .then(() => (modelState.CLAP = "ready"))
@@ -241,13 +367,11 @@ soundModel
   })
   .finally(showModels);
 
-const speechModel = createWorkerClient(new URL("./workers/speech-worker.js", import.meta.url), { onProgress });
+const speechModel = createWorkerClient(new URL("./workers/speech-worker.js?task=transcribe", import.meta.url), { onProgress });
+const textModel = createWorkerClient(new URL("./workers/speech-worker.js?task=embed", import.meta.url), { onProgress });
 speechModel
   .call("load")
-  .then(({ whisper }) => {
-    modelState.Whisper = `ready (${whisper})`; // e.g. "ready (small · GPU)"
-    whisperOnGpu = whisper === CONFIG.speech.gpu.name;
-  })
+  .then(({ whisper }) => (modelState.Whisper = `ready (${whisper})`)) // e.g. "ready (small · GPU)"
   .catch((error) => {
     modelState.Whisper = `failed: ${error.message}`;
     loadingFailed ??= `Whisper (${error.message})`;
@@ -271,7 +395,7 @@ try {
   // the sound-category table, to build the mismatch lookup used by the visuals.
   // (The worker waits for its models to load before it starts on this.)
   const soundCategories = await loadSoundCategories();
-  speechModel
+  textModel
     .call("labels", { labels: library.labels, soundCategories })
     .then(({ matchMatrix }) => {
       modelState["Text model"] = "ready";
@@ -280,7 +404,7 @@ try {
       matchTable = matchMatrix;
       if (matchTable) publish("matchTable", matchTable); // the screens build the same lookup
       debug.enableTyping((text) => {
-        wordsHeard(); // a typed sentence counts as words: the screens light up
+        wakeScene();
         understand(text, tracked(debug.addTyped(text), { input: "typed", transcript: text }));
       });
     })
@@ -303,58 +427,200 @@ try {
 // Add &loop to play it over and over, for long stability tests (step 8).
 // Begin is enabled by showLoading() above, once every model is ready.
 
-startButton.onclick = () => begin(testRecording ?? undefined);
+startButton.onclick = () => begin(testRecording ?? undefined, undefined, !!testRecording && new URLSearchParams(location.search).has("music"));
 recordingInput.onchange = () => {
-  if (recordingInput.files[0]) begin(recordingInput.files[0]);
+  if (recordingInput.files[0]) begin(recordingInput.files[0], undefined, true);
   recordingInput.value = ""; // so choosing the same file again still counts as a change
 };
 
 // recording: a file or URL to play instead of the microphone (optional)
 // deviceId: which microphone to use (optional)
-async function begin(recording, deviceId) {
-  capture?.stop(); // stop whatever input was running before
+function finishMusic(){
+  if (!musicInput) return;
+  clearTimeout(musicTimeout);
+  if (sharingTab) applePicker.stopSong();
+  if(resumeMic){begin(undefined, returnDevice);return;}
+  ++generation; musicInput=false;speech=undefined;capture?.stop();onEnd();
+}
+async function begin(recording, deviceId, music = false, sharedStream) {
+  clearTimeout(musicTimeout);
+  const returningToMic = !music && !recording && musicInput;
+  const keepScene = music ? Boolean(capture?.microphone || musicInput) : returningToMic;
+  quietSpeechRounds = 0;
+  idleSample = 0;
+  wakeNeedsRound = false;
+  wakeSpeech = undefined;
+  newestSpeechRound = -1;
+  speechIdle = false;
+  clearTimeout(speechMeaningTimer);
+  speechMeaningTimer = undefined;
+  pendingSpeechMeaning = undefined;
+  draftWords = [];
+  ++semRevision;
+  const epoch=++generation;
+  const previousShare=sharingTab;sharingTab=!!sharedStream;
+  let musicStarted = false;
+  if (music && !previousShare) {
+    resumeMic = !!capture?.microphone;
+    returnDevice = capture?.microphone?.deviceId;
+  }
+  musicInput = music;
+  player?.stop();
+  if (!keepScene) applePicker.show(false);
+  capture?.stop(); capture=undefined; // stop whatever input was running before
   // Record everything the screens are shown from the first Begin on, for the debug
   // panel's Replay button. The match table was published before, so it goes first.
   if (!recorderStarted) {
     recorder.start([["matchTable", matchTable]]);
     recorderStarted = true;
   }
-  wordRing.reset(); // a new visitor starts with an empty ring of words
-  publish("reset"); // the screens clear what the last visitor left
-  dark = true;
-  roundsWithoutWords = 0;
+  imageAssociationRound = undefined;
+  latestMeaning++;
+  if (keepScene) {
+    publish("words", wordRing.state());
+  } else {
+    wordRing.reset();
+    publish("reset");
+    speechIdle = false;
+  }
+  if (music) wakeScene();
+  idleHint.classList.remove("is-idle");
   startButton.disabled = true;
   silentRounds = 0;
-  previousSpeech = undefined; // don't let Whisper hear the end of the last input
   debug.setWarning("");
-  statusLine.textContent = recording ? "Loading the recording…" : "Waiting for microphone permission…";
+  statusLine.hidden = true;
 
   // Browsers only allow sound after a click, so the sound engine is created here, on Begin.
   audioContext ??= createAudioContext();
-  await audioContext.resume();
-  soundChooser?.reset(); // a new visitor: start again from the reference voice
-  stats.reset();
-  showStats();
-
   try {
+    await audioContext.resume();
+    soundChooser?.reset(); // a new visitor: start again from the reference voice
+    stats.reset();
+    showStats();
     player ??= await createPlayer(audioContext);
     player.setMismatch(live.mismatch);
     const loop = new URLSearchParams(location.search).has("loop");
-    capture = await startCapture({ context: audioContext, recording, deviceId, loop, onSegment, onPeek, onLevel, onSamples: soundView.pushAudio, onEnd });
+    // Whisper listens to every batch as it comes in (a new input starts from nothing).
+    // A pass of the stream this replaces may still finish: its words are dropped.
+    const stream = createSpeechStream({
+      sampleRate: audioContext.sampleRate,
+      quietDb: CONFIG.speech.stream.quietDb,
+      settings: CONFIG.speech.stream,
+      transcribe: whisper,
+      onWords: (words, language, endSample) => {
+        if (epoch === generation && stream === speech && endSample > idleSample) wordsSettled(words, language, endSample);
+      },
+      onDraft: (words, language, endSample) => {
+        if (epoch !== generation || stream !== speech || endSample <= idleSample) return;
+        const changed = words.length !== draftWords.length || words.some((word, i) => word !== draftWords[i]);
+        if (!changed && language === draftLanguage) return;
+        draftWords = words;
+        draftLanguage = language;
+        if (words.length) {
+          if (speechIdle) wakeScene();
+          if (wakeNeedsRound && usableDraft(words)) requestWakeRound(endSample);
+          publish("words", wordRing.preview(words, language));
+          if (music || needsWakePicture()) queueSpeechMeaning(words, language, { provisional: true });
+        } else publish("words", wordRing.state());
+      },
+      onPass: (pass) => {
+        console.debug("[Whisper]",pass.kind,Math.round(pass.ms)+" ms",pass.seconds.toFixed(1)+" s of audio");
+        if (stream !== speech) return;
+        roundPasses.count++;
+        roundPasses.ms = pass.ms;
+      },
+    });
+    speech = stream;
+    roundWords = [];
+    recentWords = [];
+    deferredLastRound = false;
+    let receivedSamples = 0;
+    let voiceStart;
+    let voicedSamples = 0;
+    let quietSamples = 0;
+    let measuredIdleSample;
+    const nextCapture = await startCapture({
+      context: audioContext,
+      recording,
+      sharedStream,
+      music,
+      deviceId,
+      loop,
+      onSegment: seg=>epoch===generation && onSegment(seg,epoch,music),
+      onLevel: db => {
+        if (epoch !== generation) return;
+        onLevel(db);
+        if (music && !musicStarted && db > -80) {
+          musicStarted = true;
+          startMusicTimer(epoch);
+          if (sharedStream) applePicker.heard();
+        }
+      },
+      onSamples: (batch, sampleRate) => {
+        if (epoch !== generation) return;
+        soundView.pushAudio(batch, sampleRate);
+        const voiced = stream.push(batch);
+        receivedSamples += batch.length;
+        if (!wakeNeedsRound || receivedSamples <= idleSample) return;
+        if (measuredIdleSample !== idleSample) {
+          measuredIdleSample = idleSample;
+          voiceStart = undefined;
+          voicedSamples = 0;
+          quietSamples = 0;
+        }
+
+        if (voiced) {
+          voiceStart ??= Math.max(idleSample, receivedSamples - batch.length);
+          voicedSamples += batch.length;
+          quietSamples = 0;
+          if (voicedSamples >= sampleRate * CONFIG.roundEnd.wakeSpeechSeconds) {
+            requestWakeRound(receivedSamples, voiceStart);
+          }
+        } else {
+          quietSamples += batch.length;
+          if (quietSamples > sampleRate * 0.25) {
+            voiceStart = undefined;
+            voicedSamples = 0;
+          }
+        }
+      },
+      onEnd: ()=>{if(epoch===generation){if(music)finishMusic();else onEnd();}},
+      // An ordinary early cut needs a free CLAP worker. The first round after
+      // standby can keep its samples and wait for the worker's next turn.
+      canCutEarly: () => !music && (!soundTask || wakeSpeech !== undefined),
+    });
+    if(epoch!==generation){nextCapture.stop();return;}
+    capture=nextCapture;
   } catch (error) {
+    if(epoch!==generation)return;
     console.error(error);
+    sharedStream?.getTracks().forEach(t=>t.stop());
+    if (music && resumeMic) {
+      await begin(undefined, returnDevice);
+      if (sharedStream) throw error;
+      debug.setWarning("音乐无法解码，已恢复麦克风。");
+      return;
+    }
+    startScreen.hidden = false;
+    artworkHint.hidden = true;
+    idleHint.hidden = true;
     capture = undefined;
     statusLine.textContent = explainStartError(error);
+    statusLine.hidden = false;
     startButton.disabled = false;
     return;
   }
 
   startScreen.hidden = true;
+  artworkHint.hidden = false;
+  idleHint.hidden = false;
+  applePicker.show(Boolean(capture.microphone) || music, { local: music && !sharedStream });
   debug.setInput(capture.label, capture.sampleRate);
 
   if (capture.microphone) {
     // Offer every microphone the browser can see; picking another restarts the input with it.
     const microphones = await listMicrophones();
+    if(epoch!==generation)return;
     debug.setMicrophones(microphones, capture.microphone.deviceId, (id) => begin(undefined, id));
     // The system can mute the mic while we're running (mute key, another app taking it over)
     capture.microphone.track.onmute = () => debug.setWarning("The system has muted this microphone.");
@@ -365,6 +631,7 @@ async function begin(recording, deviceId) {
   } else {
     debug.setMicrophones([]);
   }
+  return true;
 }
 
 // The browser's sound engine. If something outside the page interrupts it (the
@@ -389,16 +656,29 @@ function onLevel(db) {
   publish("level", { db: Number.isFinite(db) ? Math.round(db * 10) / 10 : null }); // -Infinity can't be sent
 }
 
-// Called every 5 seconds with a new segment.
-async function onSegment(segment) {
+// Called at the end of every round: every 5 s, or earlier when the visitor pauses
+// after speaking (CONFIG.roundEnd, src/audio/segmenter.js).
+async function onSegment(segment,epoch=generation,music=false) {
   const cutAt = performance.now(); // the moment the segment was cut: every timing counts from here
-  const prepared = await prepareSegment(segment); // 48 kHz for CLAP, 16 kHz for Whisper
+  const revision = semRevision;
+  const window = segment.soundWindow ?? segment.samples;
+  const windowStart = segment.endSample - window.length;
+  const boundary = segment.endSample + Math.ceil(segment.sampleRate * 0.05);
+  const wakeRound = !music && wakeSpeech && wakeSpeech.through > windowStart && wakeSpeech.through <= boundary;
+  const voiceStart = wakeRound ? wakeSpeech.from : undefined;
+  if (wakeRound) wakeSpeech = undefined;
+
+  // The first match uses the fresh voice on its own, so preceding silence does
+  // not fill most of the CLAP input while the visitor is waking the scene.
+  const input = voiceStart === undefined ? window : window.subarray(Math.max(0, voiceStart - windowStart));
+  const sound = await resample(input, segment.sampleRate, CONFIG.soundSampleRate);
+  if (epoch !== generation || revision !== semRevision) return;
   const prepMs = Math.round(performance.now() - cutAt);
   const round = tracked(
     debug.addRound({
       ...segment,
       prepMs,
-      onPlay: () => playSamples(prepared.sound, CONFIG.soundSampleRate),
+      onPlay: () => { if (!sharingTab) playSamples(sound, CONFIG.soundSampleRate); },
     }),
     {
       input: capture?.label,
@@ -408,60 +688,211 @@ async function onSegment(segment) {
       quiet: segment.quiet,
     },
   );
-  latestRound = round;
   stats.round(segment.quiet);
   showStats();
-
   checkForNoSignal(segment);
-  const listening = listeningWindow(prepared.speech, segment.quiet);
-  if (segment.quiet) return noWords(round, "quiet");
 
-  // Both paths at once: "how it sounds" (this 5 s) and "what it says" (the last 10 s).
-  // CLAP starts straight away, but the sound is only chosen and played once Whisper
-  // has said whether anything was said: no words, no sound (2026-11-21), and the two
-  // screens change together.
-  const transcript = transcribe(listening, round);
-  transcript.then(({ text, skipped }) => {
-    if (text) wordsHeard();
-    else if (!skipped) noWords(round, "no words recognised");
-  });
-  await Promise.all([
-    soundPath(prepared.sound, round, cutAt, transcript),
-    transcript.then(({ text, language }) => text && understand(text, round, cutAt, { language })),
-  ]);
-}
+  const isCurrent = () => epoch === generation && revision === semRevision;
+  const heard = wordsOfRound(round, segment, epoch, revision);
+  const embedding = segment.quiet && !wakeRound ? Promise.resolve() :
+    prepareSound(sound, round, { isCurrent, waitForTurn: wakeRound });
+  const wakeCurrent = () => isCurrent() && !live.soundId;
+  const wakeSound = wakeRound ? embedding.then(async result => {
+    if (!result || !wakeCurrent()) return;
+    await playSound(result, round, cutAt, wakeCurrent, CONFIG.playback.wakeFadeSeconds);
+    if (isCurrent() && speechIdle && live.soundId) wakeScene();
+  }) : undefined;
 
-// ---- No words: back to the dark screen (2026-11-21) ----
-// After CONFIG.darkAfterSilentRounds rounds in a row with no words (quiet, or nothing
-// Whisper recognised), the nature sounds fade out and both screens go back to dark:
-// the sound screen's ring and boxes fade, the semantic screen's image dissolves into
-// its dark background and its ring of words empties. The next words bring it all back.
-function noWords(round, why) {
-  roundsWithoutWords++;
-  if (dark || roundsWithoutWords < CONFIG.darkAfterSilentRounds) {
-    return round.note(`${why}: no new sound or image`);
+  if (music) {
+    const result = await embedding;
+    if (result && isCurrent()) await playSound(result, round, cutAt, isCurrent);
+    await heard;
+    return;
   }
-  dark = true;
-  round.note(`${why}: back to the dark screen`);
-  player?.stop(); // fades every sound out
-  debug.setNowPlaying(undefined);
-  wordRing.reset();
-  Object.assign(live, {
-    said: "",
-    label: undefined,
-    image: undefined,
-    soundCategory: undefined,
-    soundId: undefined,
-    soundCandidates: undefined,
-    labelCandidates: undefined,
+
+  const { text, language, pending } = await heard;
+  if (!isCurrent()) return;
+  if (!text) {
+    if (!pending && !wakeRound && ++quietSpeechRounds >= CONFIG.darkAfterSilentRounds) enterSpeechIdle(segment.endSample);
+    return;
+  }
+  wakeScene();
+  newestSpeechRound = Math.max(newestSpeechRound, segment.index);
+  const stillLatest = () => isCurrent() && segment.index === newestSpeechRound;
+  const result = wakeSound ? undefined : within(segment.quiet ? prepareSound(sound, round, { isCurrent }) : embedding, 2200);
+  await understand(text, round, cutAt, {
+    language,
+    fromStream: true,
+    stillLatest,
+    beforeImage: async () => {
+      if (wakeSound) return wakeSound;
+      const prepared = await result;
+      if (prepared && stillLatest()) await playSound(prepared, round, cutAt, stillLatest);
+    },
   });
-  latestMeaning++; // a sentence still waiting for the LLM must not bring an image back
-  publish("dark");
 }
 
-function wordsHeard() {
-  roundsWithoutWords = 0;
-  dark = false;
+function within(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise(resolve => { timer = setTimeout(resolve, ms); })])
+    .finally(() => clearTimeout(timer));
+}
+
+// ---- What was said: Whisper listening continuously (2026-11-27) ----
+// The words of a round: everything settled since the last round ended. The label is
+// chosen from a little more: what was said in the last listenSeconds, so a short
+// round still has a whole sentence or two to go on.
+async function wordsOfRound(round, segment, epoch, revision) {
+  const started = performance.now();
+  const complete = await speech.flush(CONFIG.speech.stream.flushWaitSeconds * 1000);
+  if (epoch !== generation || revision !== semRevision) return { text: "" };
+  const passes = roundPasses;
+  roundPasses = { count: 0, ms: 0 };
+  // Whisper was still hearing this round's speech when the wait ran out (a slow
+  // computer, a long sentence): the round's words wait for the next round, so the
+  // image isn't chosen from half a sentence. Only once in a row: on a computer where
+  // Whisper is always behind, the next round goes ahead with what there is.
+  if (!complete && !roundWords.length && !deferredLastRound) {
+    deferredLastRound = true;
+    round.speech({ text: "", language: "", seconds: segment.seconds, ms: passes.ms, passes: passes.count, waited: Math.round(performance.now() - started) });
+    round.note("Whisper is still hearing this round: its words count next round", "speech");
+    return { text: "", pending: true };
+  }
+  deferredLastRound = false;
+  const boundary = segment.endSample + Math.ceil(segment.sampleRate * 0.05);
+  const windowStart = segment.endSample - (segment.soundWindow ?? segment.samples).length;
+  const words = roundWords.filter(word => word.endSample > Math.max(idleSample, windowStart) && word.endSample <= boundary);
+  roundWords = roundWords.filter(word => word.endSample > boundary);
+  const language = words.at(-1)?.language ?? "";
+  const text = joinWords(words.map((word) => word.text));
+  round.speech({
+    text,
+    language,
+    seconds: segment.seconds,
+    ms: passes.ms,
+    passes: passes.count,
+    waited: Math.round(performance.now() - started),
+  });
+  if (text) publish("transcript", { text, language });
+  return { text, language };
+}
+
+// Whisper, as the stream calls it: the window's samples (at the input's rate) → text.
+// Only the expected languages; "" when nothing real was said (transcript.js).
+async function whisper(samples, onPartial) {
+  const speechSamples = await resample(samples, audioContext.sampleRate, CONFIG.speechSampleRate);
+  const languages = CONFIG.semanticScreen.ringLanguages;
+  const clean = heard => ({
+    ...heard,
+    text: languages.length && !languages.includes(heard.language) ? "" : cleanTranscript(heard.text),
+  });
+  return clean(await speechModel.call("transcribe", { samples: speechSamples, languages }, {
+    onPartial: partial => onPartial?.(clean(partial)),
+    transfer: [speechSamples.buffer],
+  }));
+}
+
+// Words the stream has just settled: onto the ring at once, and kept for the round's text.
+function wordsSettled(words, language, endSample) {
+  requestWakeRound(endSample);
+  roundWords.push(...words.map(text => ({ text, language, endSample })));
+  const time = performance.now();
+  recentWords.push(...words.map((text) => ({ text, time })));
+  recentWords = recentWords.filter(word => time - word.time <= CONFIG.speech.listenSeconds * 1000);
+  wakeScene();
+  addToRing(words, language);
+  if (musicInput || needsWakePicture()) queueSpeechMeaning([], language);
+}
+
+function requestWakeRound(endSample, startSample) {
+  if (!wakeNeedsRound) return;
+  wakeNeedsRound = false;
+  wakeSpeech = { through: endSample, from: startSample };
+  capture?.requestSpeechCut();
+}
+
+function usableDraft(words) {
+  return words.length >= 3 || (words.join("").match(/\p{Script=Han}/gu)?.length ?? 0) >= 5;
+}
+
+function needsWakePicture() {
+  return !musicInput && idleSample > 0 && !speechIdle && !live.image;
+}
+
+function queueSpeechMeaning(draft, language, { provisional = false } = {}) {
+  const wakeOnly = !musicInput;
+  const time = performance.now();
+  const last = lastProvisionalMeaning?.revision === semRevision ? lastProvisionalMeaning : undefined;
+  if (provisional) {
+    if (!usableDraft(draft)) return;
+    if (pendingSpeechMeaning && !pendingSpeechMeaning.provisional) return;
+    wakeScene();
+  }
+  const context = recentWords.filter(word => time - word.time <= CONFIG.speech.listenSeconds * 1000);
+  const text = joinWords([...context.map(word => word.text), ...draft]);
+  if (!text) return;
+  if (provisional && last?.text === text) return;
+  pendingSpeechMeaning = { text, language, time, revision: semRevision, provisional, wakeOnly };
+  if (!provisional) {
+    clearTimeout(speechMeaningTimer);
+    speechMeaningTimer = undefined;
+  }
+  scheduleSpeechMeaning();
+}
+
+function scheduleSpeechMeaning() {
+  if (activeMeaningRevision === semRevision || speechMeaningTimer !== undefined || !pendingSpeechMeaning) return;
+  let delay = 80;
+  if (pendingSpeechMeaning.provisional) {
+    const last = lastProvisionalMeaning;
+    const cooldown = last?.revision === semRevision ? last.time + 1400 - performance.now() : 0;
+    delay = Math.max(220, cooldown);
+  }
+  speechMeaningTimer = setTimeout(runSpeechMeaning, delay);
+}
+
+async function runSpeechMeaning() {
+  speechMeaningTimer = undefined;
+  if (activeMeaningRevision === semRevision || !pendingSpeechMeaning) return;
+  const { text, language, time, revision, provisional, wakeOnly } = pendingSpeechMeaning;
+  pendingSpeechMeaning = undefined;
+  if (!text || revision !== semRevision || (wakeOnly && !needsWakePicture())) return;
+  activeMeaningRevision = revision;
+  const round = tracked(debug.addSemantic(text), { input: capture?.label, transcript: text, language });
+  try {
+    const choice = await understand(text, round, time, { language, fromStream: true, provisional, wakeOnly });
+    if ((provisional || wakeOnly) && choice && revision === semRevision) {
+      lastProvisionalMeaning = { text, language, time: performance.now(), revision, choice };
+    }
+  } finally {
+    if (activeMeaningRevision === revision) activeMeaningRevision = undefined;
+    scheduleSpeechMeaning();
+  }
+}
+
+// ---- The ring of words (step 3 of DESIGN-two-screens.md) ----
+// Words go onto the ring, each compared with every label by the text model (one batch,
+// a few ms), one batch after another in the order they were said. The whole ring is
+// published, so a late screen gets every word.
+function addToRing(words, language, round) {
+  const epoch=generation;
+  if(!words.length)return ringQueue;
+  const revision=semRevision,batch=wordRing.reserve(words,language);
+  publish("words",wordRing.state(batch.positions));
+  ringQueue = ringQueue.then(async () => {
+    if(epoch!==generation||revision!==semRevision)return;
+    try {
+      const { labels, scores } = await textModel.call("words", { words });
+      if(epoch!==generation||revision!==semRevision)return;
+      wordRing.score(batch,scores,labels);
+      const snapshot=draftWords.length?wordRing.preview(draftWords,draftLanguage):wordRing.state();
+      publish("words",{...snapshot,added:[]});
+    } catch (error) {
+      console.error(error);
+      round?.note(`words for the ring failed: ${error.message}`, "speech");
+    }
+  });
+  return ringQueue;
 }
 
 // Records how long a path took, in the round's block and in the session summary
@@ -472,42 +903,74 @@ function took(path, round, since, { counted = true } = {}) {
   showStats();
 }
 
-// What Whisper hears this round: the previous round + this one, 10 s in all.
-// A word cut in half at the boundary between two rounds is then heard whole.
-// A quiet previous round is left out: silence only invites Whisper to make things up.
-function listeningWindow(samples, quiet) {
-  const previous = previousSpeech;
-  previousSpeech = quiet ? undefined : samples;
-  if (!previous || CONFIG.speech.listenSeconds <= CONFIG.roundSeconds) return samples;
+// Keep one CLAP inference in flight. A wake round keeps its fresh samples and
+// takes the next turn, even when an older inference is still finishing.
+async function prepareSound(samples, round, { isCurrent, waitForTurn = false }) {
+  if (!soundChooser) {
+    round.note("sound library not loaded");
+    return;
+  }
+  if (soundTask && !waitForTurn) {
+    stats.skip("CLAP");
+    round.note("CLAP still busy with the previous round: skipped");
+    return;
+  }
+  while (soundTask && isCurrent()) await soundTask;
+  if (!isCurrent()) return;
 
-  const joined = new Float32Array(previous.length + samples.length);
-  joined.set(previous, 0);
-  joined.set(samples, previous.length);
-  return joined;
+  const task = inferSound(samples, round, isCurrent).catch(error => {
+    console.error(error);
+    round.note("CLAP failed: " + error.message);
+  });
+  soundTask = task;
+  try {
+    return await task;
+  } finally {
+    if (soundTask === task) soundTask = undefined;
+  }
 }
 
-// ---- Sound path (step 4) ----
-// 5 s at 48 kHz → CLAP → (wait for Whisper: were there words?) → choose a nature
-// sound → play it. transcript: this round's transcribe() promise.
-async function soundPath(samples, round, cutAt, transcript) {
-  if (!soundChooser) return round.note("sound library not loaded");
-  if (soundBusy) {
-    stats.skip("CLAP");
-    return round.note("CLAP still busy with the previous round: skipped");
-  }
+async function inferSound(samples, round, isCurrent) {
+  let result = await within(soundModel.call("embed", { samples }), 8000);
+  if (!result) {
+    round.note("CLAP timed out; restarting the worker");
+    soundModel.close();
+    soundModel = createWorkerClient(soundModelURL, { onProgress });
+    if (!isCurrent()) return;
 
-  soundBusy = true;
+    result = await within(soundModel.call("embed", { samples }), 18000);
+    if (!result) {
+      soundModel.close();
+      soundModel = createWorkerClient(soundModelURL, { onProgress });
+      throw Error("CLAP did not respond after restarting");
+    }
+  }
+  if (modelState.CLAP !== "ready") {
+    modelState.CLAP = "ready";
+    showModels();
+  }
+  if (!isCurrent()) return;
+  if (player) for (const sound of soundChooser.likely(result.vector)) player.preload(sound.file);
+  return result;
+}
+
+async function playSound({ vector, ms }, round, cutAt, isCurrent, fadeSeconds) {
+  if (!isCurrent()) return;
   try {
-    const { vector, ms } = await soundModel.call("embed", { samples });
-    // No words, no sound. (If Whisper was skipped, it's unknown: the sound plays.)
-    // The sound is chosen only now, so a round without words doesn't count as one
-    // the sound choice has to rest sounds for, or move the average voice. Waiting
-    // also keeps the two screens in step: the sound starts as the words and image
-    // arrive, not 1–3 s before them.
-    const { text, skipped } = await transcript;
-    if (!text && !skipped) return;
     const choice = soundChooser.choose(vector);
     const { otherMatches, ...selection } = choice;
+    const backup = selection.candidates.find(candidate => candidate !== selection.chosen);
+    let analyser;
+    try {
+      analyser = await player.play(selection.chosen.sound.file, { isCurrent, fadeSeconds });
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (!backup) throw error;
+      round.note("Selected sound could not load; trying the next match: " + error.message);
+      selection.chosen = choice.chosen = backup;
+      analyser = await player.play(backup.sound.file, { isCurrent, fadeSeconds });
+    }
+    if (!analyser || !isCurrent()) return;
     round.sound({ ...selection, ms });
     live.soundCategory = choice.chosen.sound.category; // for the visuals' mismatch (step 10)
     live.soundId = choice.chosen.sound.id;
@@ -531,125 +994,18 @@ async function soundPath(samples, round, cutAt, transcript) {
       player?.setMismatch(live.mismatch);
       publish("mismatch", { value: live.mismatch, soundCategory: live.soundCategory, label: live.label });
     }
-    // Fades in and repeats until the next sound, while the one before fades out. Its live waveform and spectrum
-    // go into its box on the sound screen (only on this page: audio can't be sent
-    // to another window, and a replay plays no sound).
-    const analyser = await player.play(choice.chosen.sound.file);
     soundView.setPlaying(choice.chosen.sound.id, analyser);
     took("sound", round, cutAt);
     debug.setNowPlaying(choice.chosen.sound);
   } catch (error) {
     console.error(error);
     round.note(`sound path failed: ${error.message}`);
-  } finally {
-    soundBusy = false;
   }
 }
 
 // ---- Meaning path (step 5) ----
-// the last 10 s at 16 kHz → Whisper → text (in the language spoken). Resolves with
-// { text, language } — text is "" when nothing real was said — or { skipped: true }
-// when Whisper was still busy. understand() then takes the text on to a label.
-async function transcribe(samples, round) {
-  // An early look still running (onPeek) finishes first: a second or so, and the
-  // round's Whisper then hears the whole 10 s. (Never skipped for it, unlike below.)
-  if (peekRun && !speechBusy) {
-    speechBusy = true;
-    await peekRun;
-    speechBusy = false;
-  } else if (speechBusy) {
-    stats.skip("Whisper");
-    round.note("Whisper still busy with the previous round: skipped", "speech");
-    return { text: "", skipped: true };
-  }
-
-  // Only Whisper itself counts as busy. Waiting for the LLM (up to 4 s) happens
-  // after this, so a slow answer never makes the next round's Whisper skip.
-  speechBusy = true;
-  try {
-    const heard = await speechModel.call("transcribe", { samples });
-    const cleaned = cleanTranscript(heard.text);
-    round.speech({ ...heard, text: cleaned, ignored: !cleaned && heard.text ? heard.text : undefined });
-    const text = expectedLanguage(cleaned, heard.language, round);
-    if (text) publish("transcript", { text, language: heard.language });
-    return { text, language: heard.language };
-  } catch (error) {
-    console.error(error);
-    round.note(`meaning path failed: ${error.message}`, "speech");
-    return { text: "" };
-  } finally {
-    speechBusy = false;
-  }
-}
-
-// A language nobody is expected to speak is almost always Whisper hearing words in
-// noise (it looked like garbled text): counted as no words at all
-// (CONFIG.semanticScreen.ringLanguages). Typed sentences don't come through here.
-function expectedLanguage(text, language, round, why = "counted as no words") {
-  const allowed = CONFIG.semanticScreen.ringLanguages;
-  if (!text || !allowed.length || allowed.includes(language)) return text;
-  round?.note(`heard as “${language}”, not one of ${allowed.join(", ")}: ${why}`, "speech");
-  return "";
-}
-
-// ---- The early look (2026-11-21) ----
-// Partway into a round (CONFIG.speech.peekSeconds), Whisper hears the last round + what
-// this one has collected so far, and any new words go straight onto the semantic
-// screen's ring, instead of waiting for the end of the round. Nothing else: the sound
-// and the image still change together, when the round ends (onSegment). The round's
-// own transcript starts at the same moment as this one, so the words heard here are
-// recognised there as already on the ring (words.js, repeatedAtStart).
-// Skipped while the screens are dark (the round's own words light them up), in a
-// quiet stretch, while Whisper is busy, and on the processor (too slow to fit in).
-async function onPeek(peek) {
-  const { peekSeconds, peekOnCpu } = CONFIG.speech;
-  if (!peekSeconds || dark || speechBusy || peekRun || !(whisperOnGpu || peekOnCpu)) return;
-  if (!(peek.levelDb >= CONFIG.quietBelowDb)) return;
-  const round = latestRound;
-  let done;
-  peekRun = new Promise((resolve) => (done = resolve));
-  try {
-    const speech = await resample(peek.samples, peek.sampleRate, CONFIG.speechSampleRate);
-    const before = previousSpeech;
-    const samples = before ? joinSamples(before, speech) : speech;
-    const heard = await speechModel.call("transcribe", { samples });
-    const text = expectedLanguage(cleanTranscript(heard.text), heard.language, round, "early look ignored");
-    if (text && !dark) {
-      round?.note(`early look (${heard.ms} ms): “${text}”`, "speech");
-      await addWords(text, heard.language, round, false);
-    }
-  } catch (error) {
-    console.error(error);
-    round?.note(`early look failed: ${error.message}`, "speech");
-  } finally {
-    peekRun = undefined;
-    done();
-  }
-}
-
-function joinSamples(a, b) {
-  const joined = new Float32Array(a.length + b.length);
-  joined.set(a, 0);
-  joined.set(b, a.length);
-  return joined;
-}
-
-// ---- The ring of words (step 3 of DESIGN-two-screens.md) ----
-// The new words of a transcript go onto the ring, each compared with every label by
-// the text model (one batch, a few ms). Runs alongside the labelling, so it never
-// delays the image. The whole ring is published, so a late screen gets every word.
-async function addWords(text, language, round, typed) {
-  const words = wordRing.newWords(text, language, { typed });
-  if (!words.length) return round.note("no new words for the ring (all heard in the last round)", "speech");
-  try {
-    const { labels, scores } = await speechModel.call("words", { words });
-    const added = wordRing.add(words, scores, labels, language);
-    publish("words", wordRing.state(added));
-  } catch (error) {
-    console.error(error);
-    round.note(`words for the ring failed: ${error.message}`, "speech");
-  }
-}
+// Whisper → text: see wordsOfRound() and whisper(), above, and src/semantic/speech-stream.js.
+// understand() takes the text on to a label.
 
 // Text → a label → an image. Used for speech and for sentences typed in the debug panel.
 // First the local text model answers (fast, free). Then, if the LLM is on, it is
@@ -657,44 +1013,55 @@ async function addWords(text, language, round, typed) {
 // The image is chosen once the label is settled, so it changes only once per round.
 // cutAt: when the segment was cut (undefined for a typed sentence)
 // language: what Whisper heard (undefined for a typed sentence: the browser guesses)
-async function understand(text, round, cutAt, { language } = {}) {
+// fromStream: the words are on the ring already (speech-stream.js); a typed sentence's aren't
+async function understand(text, round, cutAt, {
+  language, fromStream = false, provisional = false, wakeOnly = false, stillLatest, beforeImage,
+} = {}) {
   const since = cutAt ?? performance.now();
-  // Sentences are numbered as they arrive. If a newer one is settled first (say this
-  // one waited longer for the LLM), this one must not replace its image afterwards.
+  const revision = semRevision;
   const number = ++latestMeaning;
-  // The ring of words, at the same time as the labelling (both in the speech worker,
-  // one after the other). The image waits for it, so the screen already has this
-  // sentence's words when the label's line has to find one of them.
-  const wordsAdded = addWords(text, language, round, cutAt === undefined);
+  const isCurrent = () => revision === semRevision && number > meaningResolved &&
+    (!wakeOnly || needsWakePicture()) && (!stillLatest || stillLatest());
+  const wordsAdded = fromStream ? ringQueue : addToRing(wordRing.newWords(text, language, { typed: true }), language, round);
+  let ranking;
   let label;
   try {
-    const { ranking, ms } = await speechModel.call("label", { text });
-    round.label({ ranking, ms, source: "local" });
-    label = ranking[0].id;
-    live.labelCandidates = ranking; // for the embedding HUD (step 10)
+    const result = await textModel.call("label", { text });
+    ranking = result.ranking;
+    round.label({ ranking, ms: result.ms, source: "local" });
+    label = ranking[0]?.id;
   } catch (error) {
-    console.error(error);
-    round.note(`labelling failed: ${error.message}`, "speech");
+    round.note("Labelling failed: " + error.message, "speech");
+  }
+  if (!isCurrent()) return;
+
+  if (llm && !provisional && !wakeOnly) {
+    const labeller = llm;
+    const remote = labeller.ask(text).then(answer => {
+      if (isCurrent()) round.llm(answer);
+      return answer;
+    }).catch(error => {
+      if (isCurrent()) round.note("LLM failed: " + error.message, "speech");
+    }).finally(() => {
+      if (labeller.usage.calls) debug.setLlmUsage(labeller.usage, CONFIG.llm.model);
+    });
+    // A late optional network answer must not hold a live speech round open.
+    const answer = beforeImage ? await within(remote, 450) : await remote;
+    label = answer?.id ?? label;
   }
 
-  if (llm) {
-    try {
-      const answer = await llm.ask(text);
-      round.llm(answer);
-      label = answer.id;
-    } catch (error) {
-      round.note(`LLM failed: ${error.message} · keeping the local label`, "speech");
-    } finally {
-      if (llm.usage.calls) debug.setLlmUsage(llm.usage, CONFIG.llm.model);
-    }
-  }
-
-  await wordsAdded; // never throws: addWords notes its own failures
-  if (!label) return;
-  if (number !== latestMeaning) return round.note("a newer sentence was understood first: image not changed", "speech");
+  await within(wordsAdded, 100);
+  if (!isCurrent()) return;
+  if (beforeImage) await within(beforeImage(), 450);
+  if (!label || !isCurrent()) return;
   live.said = text;
   live.label = label;
-  showImage(label, text, round, since, cutAt !== undefined);
+  live.labelCandidates = ranking;
+  if (!wakeOnly) meaningResolved = number;
+  const last = lastProvisionalMeaning;
+  const reuse = fromStream && !provisional && last?.revision === revision && last.text === text &&
+    last.language === language && live.image === last.choice.image && last.choice.image.label === label;
+  return showImage(label, text, round, since, cutAt !== undefined, number, language, reuse ? last.choice : undefined);
 }
 
 // ---- Images (step 7) and the visuals' mismatch (step 10) ----
@@ -707,8 +1074,8 @@ async function understand(text, round, cutAt, { language } = {}) {
 // screen eases to each new value (src/views/semantic/semantic-view.js). The image
 // also carries the local label ranking, for the semantic screen's label boxes.
 // counted: include the time in the session summary (not for typed sentences)
-function showImage(label, text, round, since, counted) {
-  const choice = imageChooser?.next(label);
+function showImage(label, text, round, since, counted, imageRound, language, previousChoice) {
+  const choice = previousChoice ?? imageChooser?.next(label);
   if (!choice) return round.note(`no images for “${label}”`, "speech");
   live.mismatch = 1 - match(live.soundCategory, label);
   player?.setMismatch(live.mismatch);
@@ -722,7 +1089,10 @@ function showImage(label, text, round, since, counted) {
   // For the semantic screen: the image, and the round's candidates for its HUD.
   // Each screen loads the image itself; the time counted here is until it is
   // announced (loading it takes the screen a few more milliseconds from the local server).
+  const selectedWord = selectAssociationWord(text, label, language);
+  imageAssociationRound = imageRound;
   publish("image", {
+    imageRound,
     file: choice.image.file,
     id: choice.image.id,
     label,
@@ -735,9 +1105,52 @@ function showImage(label, text, round, since, counted) {
       labelCandidates: live.labelCandidates ?? [],
       chosenSoundId: live.soundId,
       chosenLabel: label,
+      selectedWord,
     },
   });
   took("image", round, since, { counted });
+  if (selectedWord) {
+    void publishAssociation({ imageRound, text, selectedWord, label, language }, round);
+  }
+  return choice;
+}
+
+function selectAssociationWord(text, label, language) {
+  const { slots, labels } = wordRing.state();
+  const sentenceWords = new Set(splitWords(text, language).map(normalizeWord));
+  const inSentence = slots.map((word) => word && sentenceWords.has(normalizeWord(word.text)) ? word : null);
+  const slot = closestWordSlot(inSentence, labels.indexOf(label));
+  if (slot >= 0) return { slot, text: slots[slot].text };
+}
+
+// The image arrives first. Keep a late keyword tied to the image and highlighted word from its round.
+async function publishAssociation({ imageRound, text, selectedWord, label, language }, round) {
+  const isCurrent = () =>
+    imageAssociationRound === imageRound && wordRing.state().slots[selectedWord.slot]?.text === selectedWord.text;
+  let term;
+  if (llm && apiKey.get()) {
+    try {
+      term = await llm.askAssociation({ text, selectedWord: selectedWord.text, labelId: label, language });
+    } catch (error) {
+      if (isCurrent()) round.note(`LLM association unavailable: ${error.message} · using local association`, "speech");
+    } finally {
+      if (llm.usage.calls) debug.setLlmUsage(llm.usage, CONFIG.llm.model);
+    }
+  }
+  if (!isCurrent()) return;
+
+  if (!term) {
+    const candidates = associationCandidates(label, text, selectedWord.text, language);
+    if (!candidates.length) return;
+    try {
+      const result = await textModel.call("association", { text, selectedWord: selectedWord.text, candidates });
+      if (candidates.includes(result.term)) term = result.term;
+    } catch (error) {
+      if (isCurrent()) round.note(`Local association ranking unavailable: ${error.message}`, "speech");
+    }
+    term ??= candidates[0];
+  }
+  if (isCurrent()) publish("association", { imageRound, term });
 }
 
 // The LLM line and key box in the debug panel
@@ -777,12 +1190,21 @@ function checkForNoSignal(segment) {
 
 // When a recording finishes, fade the nature sound out and bring the start screen back.
 function onEnd() {
+  clearTimeout(speechMeaningTimer);
+  speechMeaningTimer = undefined;
+  pendingSpeechMeaning = undefined;
+  draftWords = [];
+  ++semRevision;
+  applePicker.show(false);
+  imageAssociationRound = undefined;
+  latestMeaning++;
   publish("end"); // the screens clear the ring and let the voice's energy fall
   live.levelDb = -Infinity;
   debug.setLevel(-Infinity);
   player.stop();
   debug.setNowPlaying(undefined);
-  statusLine.textContent = "The recording has finished.";
+  idleHint.hidden = true;
+  artworkHint.hidden = true;
   startButton.disabled = false;
   startScreen.hidden = false;
 }

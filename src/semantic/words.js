@@ -36,6 +36,33 @@ function isRealWord(word) {
 // For comparing: capitals and full-width forms don't count
 export const normalizeWord = (word) => word.normalize("NFKC").toLowerCase();
 
+// Words back into a line of text: a space only between two words written with
+// spaces (Latin letters, digits), none between Chinese characters.
+// ["湖面", "很", "安静"] → "湖面很安静"; ["the", "lake"] → "the lake"
+export function joinWords(words) {
+  let text = "";
+  for (const word of words) {
+    if (text && /[\p{Script=Latin}\p{N}]$/u.test(text) && /^[\p{Script=Latin}\p{N}]/u.test(word)) text += " ";
+    text += word;
+  }
+  return text;
+}
+
+// Share the same selection rule between the engine and the word overlay.
+export function closestWordSlot(slots, labelIndex) {
+  if (labelIndex < 0) return -1;
+  let best = -1;
+  let highest = -Infinity;
+  for (let slot = 0; slot < slots.length; slot++) {
+    const score = slots[slot]?.scores?.[labelIndex];
+    if (Number.isFinite(score) && score > highest) {
+      best = slot;
+      highest = score;
+    }
+  }
+  return best;
+}
+
 // The ring of words itself, kept by the engine (main.js) and sent whole to the
 // semantic screen each round, so a screen opened late gets every word at once.
 // It has a fixed number of slots around the circle. New words go into the next
@@ -71,14 +98,28 @@ export function createWordRing(slotCount) {
       });
     },
 
+    preview(words,lang){
+      const visible=slots.slice(),added=[];
+      words.forEach((text,n)=>{const i=(cursor+n)%slotCount;visible[i]={ text, scores: [], draft: true };added.push(i);});
+      return {labels,language:lang||language,slots:visible,added};
+    },
+    reserve(words,lang) {
+      const positions=this.add(words,words.map(()=>[]),labels,lang);
+      return {positions,entries:positions.map(i=>slots[i])};
+    },
+    score(batch,rows,ids) {
+      labels=ids;
+      batch.positions.forEach((i,n)=>{if(slots[i]===batch.entries[n] && slots[i]?.text===batch.entries[n]?.text)
+        slots[i].scores=rows[n].map(v=>Math.round(v*1000)/1000);});
+    },
     // What is published on the bus: every slot, and which were just filled
     state(added = []) {
       return { labels, language, slots, added };
     },
 
-    reset() {
+    reset({ keepCursor = false } = {}) {
       slots = new Array(slotCount).fill(null);
-      cursor = 0;
+      if (!keepCursor) cursor = 0;
       previous = [];
       language = "";
     },

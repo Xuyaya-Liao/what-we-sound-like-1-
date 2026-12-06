@@ -14,7 +14,7 @@
 // samples, about 2 MB a minute), so the ring stays empty during a replay.
 
 const FORMAT = "wwsl-replay";
-const RECORDED = new Set(["level", "sound", "mismatch", "transcript", "words", "image", "matchTable", "dark", "reset", "end"]);
+const RECORDED = new Set(["semanticDark", "level", "sound", "mismatch", "transcript", "words", "image", "association", "matchTable", "dark", "active", "reset", "end"]);
 const LEVEL_EVERY_MS = 100; // loudness arrives ~25 times a second; 10 is plenty for the visuals
 const MAX_EVENTS = 50000; // about 80 minutes; the oldest are dropped after that
 const LONGEST_PAUSE_MS = 3000; // a long pause in the recording (start screen…) plays as 3 s

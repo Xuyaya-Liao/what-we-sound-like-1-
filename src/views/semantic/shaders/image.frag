@@ -63,6 +63,7 @@ uniform float uCurrentZoom;
 uniform float uPreviousZoom;
 
 uniform vec2 uResolution;
+uniform float uSeamOverlap; // expanded photo canvas, in CSS pixels (zero on a separate screen)
 uniform float uTime;        // seconds
 uniform float uTransition;  // 0 = just switched … 1 = fully switched over
 
@@ -169,10 +170,18 @@ float edgeStrength(sampler2D image, vec2 size, float zoom, vec2 uv) {
   return length(vec2(right - here, down - here));
 }
 
-// What shows before any image has loaded: a dark background with a faint drift
+// What shows where there is no image (before the first one, and the dark screen after
+// no words): the same dark as the sound screen (2026-11-27). Pure black, with the
+// sound screen's faint light scanlines (style.css, #sound-screen::after: a 1 px line
+// of white at 0.045 every 4.5 px, from the top). Until now it was a bluish base with a
+// drifting noise, so the two dark screens looked different.
 vec3 emptyColour(vec2 p, float t) {
-  vec3 base = vec3(0.04, 0.045, 0.05);
-  return base + vec3(0.04, 0.05, 0.07) * fbm(p * 0.7 + t);
+  // The same profile as the CSS gradient, sampled at this pixel's centre: white 0.045
+  // for the first pixel of every 4.5, fading to nothing over the next (measured equal to
+  // the sound screen's dark, 2026-11-30; before, it was 1 px only and a little darker)
+  float phase = mod(vTexCoord.y * uResolution.y, 4.5);
+  float line = phase < 1.0 ? 1.0 : clamp(2.0 - phase, 0.0, 1.0);
+  return vec3(0.045 * line);
 }
 
 // Pushes a colour's channels apart from their shared average: more difference
@@ -184,6 +193,8 @@ vec3 boostSaturation(vec3 colour, float amount) {
 
 void main() {
   vec2 uv = vTexCoord;
+  // Keep the photo framed in the original panel; only the seam uses the extra pixels.
+  uv.x += (uv.x - 1.0) * uSeamOverlap / uResolution.x;
   float aspect = uResolution.x / uResolution.y;
 
   // The mismatch in effect RIGHT NOW. It eases from the old value to the new one,
@@ -260,38 +271,47 @@ void main() {
   vec2 split = (flowDir + vec2(0.3, 0.0)) * uAberrationAmount * m * settled;
 
   // ---- Read both images there ----
-  vec3 empty = emptyColour(flowP, t);
-  vec3 current = uHasCurrent > 0.5 ? sampleImage(uCurrent, uCurrentSize, uCurrentZoom, sampleUv, split) : empty;
-  vec3 previous = uHasPrevious > 0.5 ? sampleImage(uPrevious, uPreviousSize, uPreviousZoom, sampleUv, split) : empty;
+  vec3 current = uHasCurrent > 0.5 ? sampleImage(uCurrent, uCurrentSize, uCurrentZoom, sampleUv, split) : emptyColour(flowP, t);
+  vec3 colour = current;
+  float hasImage = uHasCurrent;
+  if (uTransition < 1.0) {
+    vec3 previous = uHasPrevious > 0.5 ? sampleImage(uPrevious, uPreviousSize, uPreviousZoom, sampleUv, split) : emptyColour(flowP, t);
 
-  // ---- The new image spreads out from the chosen label (step 3 of the redesign) ----
-  // Until 2026-11-20 every cell flipped at a random moment, all over the picture.
-  // Now a cell flips when the spreading front reaches it: the front starts at
-  // uOrigin (the chosen label's box on screen) and grows until it has covered the
-  // farthest corner. Each cell still gets a little randomness, on its own fixed,
-  // fine grid (uDissolveGrid), so the front's edge is broken into small pieces
-  // rather than a clean circle. A higher mismatch makes that edge more ragged.
-  vec2 dissolveId = floor(warpedUv * uResolution / uDissolveGrid);
-  float dissolveRandom = hash(dissolveId + 500.0); // +500: a different pattern from cellRandom
-  vec2 cellCentre = (dissolveId + 0.5) * uDissolveGrid / uResolution;
-  vec2 toOrigin = (cellCentre - uOrigin) * vec2(aspect, 1.0); // measured in screen heights
-  // The farthest corner from the origin, so the front always covers everything
-  vec2 farCorner = vec2(max(uOrigin.x, 1.0 - uOrigin.x) * aspect, max(uOrigin.y, 1.0 - uOrigin.y));
-  float reach = length(toOrigin) / length(farCorner); // 0 at the origin … 1 at the farthest corner
-  float roughness = uSpreadRoughness * (1.0 + m);
-  float scatter = reach * (1.0 - roughness) + dissolveRandom * roughness;
-  float edge = 0.06;
-  float front = uTransition * (1.0 + 2.0 * edge) - edge;
-  float shown = smoothstep(scatter - edge, scatter + edge, front);
-  vec3 colour = mix(previous, current, shown);
+    // ---- The new image spreads out from the chosen label (step 3 of the redesign) ----
+    // Until 2026-11-20 every cell flipped at a random moment, all over the picture.
+    // Now a cell flips when the spreading front reaches it: the front starts at
+    // uOrigin (the chosen label's box on screen) and grows until it has covered the
+    // farthest corner. Each cell still gets a little randomness, on its own fixed,
+    // fine grid (uDissolveGrid), so the front's edge is broken into small pieces
+    // rather than a clean circle. A higher mismatch makes that edge more ragged.
+    vec2 dissolveId = floor(warpedUv * uResolution / uDissolveGrid);
+    float dissolveRandom = hash(dissolveId + 500.0); // +500: a different pattern from cellRandom
+    vec2 cellCentre = (dissolveId + 0.5) * uDissolveGrid / uResolution;
+    vec2 toOrigin = (cellCentre - uOrigin) * vec2(aspect, 1.0); // measured in screen heights
+    // The farthest corner from the origin, so the front always covers everything
+    vec2 farCorner = vec2(max(uOrigin.x, 1.0 - uOrigin.x) * aspect, max(uOrigin.y, 1.0 - uOrigin.y));
+    float reach = length(toOrigin) / length(farCorner); // 0 at the origin … 1 at the farthest corner
+    float roughness = uSpreadRoughness * (1.0 + m);
+    float scatter = reach * (1.0 - roughness) + dissolveRandom * roughness;
+    float edge = 0.06;
+    float front = uTransition * (1.0 + 2.0 * edge) - edge;
+    float shown = smoothstep(scatter - edge, scatter + edge, front);
+    colour = mix(previous, current, shown);
+    // 1 where a real image is showing, 0 where there is none (the dark screen). The grain
+    // and the shader's own scanlines below are left off the dark, so it matches the sound
+    // screen's (2026-11-27).
+    hasImage = mix(uHasPrevious, uHasCurrent, shown);
 
-  // A soft glow on the dissolving edge itself
-  float rim = 1.0 - abs(shown * 2.0 - 1.0);
-  colour += rim * 0.3 * vec3(1.0, 0.95, 0.85);
+    // A soft glow on the dissolving edge itself
+    float rim = 1.0 - abs(shown * 2.0 - 1.0);
+    colour += rim * 0.3 * vec3(1.0, 0.95, 0.85) * hasImage;
+  }
 
   // ---- Colour: pushed toward inverted and high-saturation as m rises ----
-  colour = boostSaturation(colour, uSaturateAmount * m * settled);
-  colour = mix(colour, 1.0 - colour, uInvertAmount * m * settled * 0.35);
+  // (Only on the image, never the dark: with mismatch at its starting 0.25, the
+  // inversion lifted the black to a grey, 2026-11-30)
+  colour = boostSaturation(colour, uSaturateAmount * m * settled * hasImage);
+  colour = mix(colour, 1.0 - colour, uInvertAmount * m * settled * 0.35 * hasImage);
   // an occasional full flash to negative colour — the most disruptive effect to
   // legibility, so it is almost entirely reserved for the moment of a switch
   // (uActivity, not the gentler "settled" floor): rare even at m = 1 right after
@@ -301,7 +321,7 @@ void main() {
   float flashNoise = noise(vec2(7.0, uTime * 1.1));
   float flashThreshold = 1.0 - uInvertAmount * m * uActivity * 0.6;
   float flashActive = smoothstep(flashThreshold, flashThreshold + 0.08, flashNoise);
-  colour = mix(colour, 1.0 - colour, flashActive * 0.85);
+  colour = mix(colour, 1.0 - colour, flashActive * 0.85 * hasImage);
 
   // ---- Offset outline ----
   // A glowing trace along the edges of things in the photo (a shoreline, a tree
@@ -317,7 +337,7 @@ void main() {
   // ---- Scanlines: the signature of a GOOD match. Fades out as m rises, handing
   // over to the blockier, glitchier look above. ----
   float scanline = 0.5 + 0.5 * sin(uv.y * uResolution.y * 1.4);
-  colour *= 1.0 - uScanlineAmount * (1.0 - m) * (1.0 - scanline) * 0.55;
+  colour *= 1.0 - uScanlineAmount * (1.0 - m) * (1.0 - scanline) * 0.55 * hasImage;
 
   // ---- Volume's one allowed effect here: a light brightness pulse ----
   colour *= 1.0 + uEnergyGlow * uEnergy;
@@ -325,8 +345,8 @@ void main() {
   // ---- Finish: vignette and grain ----
   vec2 fromCentre = (uv - 0.5) * vec2(aspect, 1.0);
   float corner = length(fromCentre) / length(vec2(aspect, 1.0) * 0.5); // 0 centre … 1 corner
-  colour *= 1.0 - uVignette * smoothstep(0.4, 1.0, corner);
-  colour += (hash(uv * uResolution + fract(uTime) * 97.0) - 0.5) * uGrain * (0.6 + 0.4 * m);
+  colour *= 1.0 - uVignette * smoothstep(0.4, 1.0, corner) * hasImage; // not on the dark screen: it dimmed the scanlines towards the edges
+  colour += (hash(uv * uResolution + fract(uTime) * 97.0) - 0.5) * uGrain * (0.6 + 0.4 * m) * hasImage;
 
   // (The live input spectrum used to be painted in here too; since the two-screen
   // redesign it has its own screen — src/views/sound/.)

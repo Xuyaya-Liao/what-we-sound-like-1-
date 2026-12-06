@@ -8,9 +8,8 @@
 // The browser can do this conversion for us: an OfflineAudioContext is a sound
 // engine that renders as fast as possible into memory instead of to the speakers.
 // We play the segment into one set to the target rate, and read back the result.
-// (The earlier demo's speechSamples() used the same trick.)
-
-import { CONFIG } from "../config.js";
+// (The earlier demo's speechSamples() used the same trick.) Used for CLAP's 5 s of each
+// round (main.js, onSegment) and for every Whisper pass (main.js, whisper).
 
 export async function resample(samples, fromRate, toRate) {
   if (fromRate === toRate) return samples;
@@ -23,13 +22,4 @@ export async function resample(samples, fromRate, toRate) {
   source.connect(offline.destination);
   source.start();
   return (await offline.startRendering()).getChannelData(0);
-}
-
-// Returns both versions of a segment: { sound: 48 kHz for CLAP, speech: 16 kHz for Whisper }
-export async function prepareSegment(segment) {
-  const [sound, speech] = await Promise.all([
-    resample(segment.samples, segment.sampleRate, CONFIG.soundSampleRate),
-    resample(segment.samples, segment.sampleRate, CONFIG.speechSampleRate),
-  ]);
-  return { sound, speech };
 }

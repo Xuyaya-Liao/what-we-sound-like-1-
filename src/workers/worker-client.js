@@ -27,25 +27,42 @@ export function createWorkerClient(url, { onProgress } = {}) {
       return;
     }
     const call = waiting.get(data.id);
+    if (data.type === "partial") {
+      call?.onPartial?.(data.result);
+      return;
+    }
     waiting.delete(data.id);
     if (data.error) call?.reject(new Error(data.error));
     else call?.resolve(data.result);
   };
 
-  // A crash inside the worker (e.g. a typo) fails every waiting call instead of hanging forever.
-  worker.onerror = (event) => {
-    console.error(event);
-    for (const call of waiting.values()) call.reject(new Error(event.message || "The worker crashed"));
+  function rejectCalls(error) {
+    for (const call of waiting.values()) call.reject(error);
     waiting.clear();
+  }
+
+  // A crash inside the worker (e.g. a typo) fails every waiting call instead of hanging forever.
+  worker.onerror = event => {
+    console.error(event);
+    rejectCalls(new Error(event.message || "The worker crashed"));
   };
 
   return {
+    close() {
+      worker.terminate();
+      rejectCalls(new Error("The worker was closed"));
+    },
     // Sends { id, type, ...payload } and resolves with the worker's result.
-    call(type, payload = {}) {
+    call(type, payload = {}, { onPartial, transfer = [] } = {}) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        waiting.set(id, { resolve, reject });
-        worker.postMessage({ id, type, ...payload });
+        waiting.set(id, { resolve, reject, onPartial });
+        try {
+          worker.postMessage({ id, type, ...payload }, transfer);
+        } catch (error) {
+          waiting.delete(id);
+          reject(error);
+        }
       });
     },
   };

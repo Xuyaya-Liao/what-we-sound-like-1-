@@ -1,0 +1,400 @@
+{
+  "format": "wwsl-replay",
+  "version": 1,
+  "demo": "Preset association words",
+  "events": [
+    {
+      "t": 0,
+      "type": "reset",
+      "data": {}
+    },
+    {
+      "t": 300,
+      "type": "transcript",
+      "data": {
+        "text": "我今天有点难过，想看看窗外。",
+        "language": "zh"
+      }
+    },
+    {
+      "t": 335,
+      "type": "words",
+      "data": {
+        "labels": [
+          "storm",
+          "still_water",
+          "flowing_water",
+          "fog",
+          "wind_vegetation",
+          "coast"
+        ],
+        "language": "zh",
+        "slots": [
+          {
+            "text": "我",
+            "scores": [
+              0.11,
+              0.262,
+              0.201,
+              0.14,
+              0.292,
+              0.231
+            ]
+          },
+          {
+            "text": "今天",
+            "scores": [
+              0.201,
+              0.14,
+              0.292,
+              0.231,
+              0.171,
+              0.11
+            ]
+          },
+          {
+            "text": "有点",
+            "scores": [
+              0.292,
+              0.231,
+              0.171,
+              0.11,
+              0.262,
+              0.201
+            ]
+          },
+          {
+            "text": "难过",
+            "scores": [
+              0.68,
+              0.11,
+              0.262,
+              0.201,
+              0.14,
+              0.292
+            ]
+          },
+          {
+            "text": "想",
+            "scores": [
+              0.262,
+              0.201,
+              0.14,
+              0.292,
+              0.231,
+              0.171
+            ]
+          },
+          {
+            "text": "看看",
+            "scores": [
+              0.14,
+              0.292,
+              0.231,
+              0.171,
+              0.11,
+              0.262
+            ]
+          },
+          {
+            "text": "窗外",
+            "scores": [
+              0.231,
+              0.171,
+              0.11,
+              0.262,
+              0.201,
+              0.14
+            ]
+          },
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "added": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      }
+    },
+    {
+      "t": 940,
+      "type": "image",
+      "data": {
+        "imageRound": 1,
+        "id": "wc-12140911",
+        "file": "assets/images/wc-12140911.jpg",
+        "label": "storm",
+        "title": "Stormcloud.jpg",
+        "mismatch": 0.18,
+        "text": "我今天有点难过，想看看窗外。",
+        "analysis": {
+          "labelCandidates": [
+            {
+              "id": "storm",
+              "score": 0.56
+            },
+            {
+              "id": "still_water",
+              "score": 0.499
+            },
+            {
+              "id": "flowing_water",
+              "score": 0.438
+            },
+            {
+              "id": "fog",
+              "score": 0.377
+            },
+            {
+              "id": "wind_vegetation",
+              "score": 0.316
+            },
+            {
+              "id": "coast",
+              "score": 0.255
+            }
+          ],
+          "chosenLabel": "storm",
+          "selectedWord": {
+            "slot": 3,
+            "text": "难过"
+          }
+        }
+      }
+    },
+    {
+      "t": 1840,
+      "type": "association",
+      "data": {
+        "imageRound": 1,
+        "term": "阴沉"
+      }
+    },
+    {
+      "t": 4200,
+      "type": "level",
+      "data": {
+        "db": null
+      }
+    },
+    {
+      "t": 5900,
+      "type": "dark",
+      "data": {}
+    },
+    {
+      "t": 6850,
+      "type": "transcript",
+      "data": {
+        "text": "I miss how quiet the lake was.",
+        "language": "en"
+      }
+    },
+    {
+      "t": 6885,
+      "type": "words",
+      "data": {
+        "labels": [
+          "storm",
+          "still_water",
+          "flowing_water",
+          "fog",
+          "wind_vegetation",
+          "coast"
+        ],
+        "language": "en",
+        "slots": [
+          {
+            "text": "I",
+            "scores": [
+              0.11,
+              0.262,
+              0.201,
+              0.14,
+              0.292,
+              0.231
+            ]
+          },
+          {
+            "text": "miss",
+            "scores": [
+              0.201,
+              0.14,
+              0.292,
+              0.231,
+              0.171,
+              0.11
+            ]
+          },
+          {
+            "text": "how",
+            "scores": [
+              0.292,
+              0.231,
+              0.171,
+              0.11,
+              0.262,
+              0.201
+            ]
+          },
+          {
+            "text": "quiet",
+            "scores": [
+              0.171,
+              0.68,
+              0.262,
+              0.201,
+              0.14,
+              0.292
+            ]
+          },
+          {
+            "text": "the",
+            "scores": [
+              0.262,
+              0.201,
+              0.14,
+              0.292,
+              0.231,
+              0.171
+            ]
+          },
+          {
+            "text": "lake",
+            "scores": [
+              0.14,
+              0.292,
+              0.231,
+              0.171,
+              0.11,
+              0.262
+            ]
+          },
+          {
+            "text": "was",
+            "scores": [
+              0.231,
+              0.171,
+              0.11,
+              0.262,
+              0.201,
+              0.14
+            ]
+          },
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "added": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      }
+    },
+    {
+      "t": 7490,
+      "type": "image",
+      "data": {
+        "imageRound": 2,
+        "id": "wc-715348",
+        "file": "assets/images/wc-715348.jpg",
+        "label": "still_water",
+        "title": "Mount Hood reflected in Mirror Lake, Oregon.jpg",
+        "mismatch": 0.18,
+        "text": "I miss how quiet the lake was.",
+        "analysis": {
+          "labelCandidates": [
+            {
+              "id": "still_water",
+              "score": 0.56
+            },
+            {
+              "id": "storm",
+              "score": 0.499
+            },
+            {
+              "id": "flowing_water",
+              "score": 0.438
+            },
+            {
+              "id": "fog",
+              "score": 0.377
+            },
+            {
+              "id": "wind_vegetation",
+              "score": 0.316
+            },
+            {
+              "id": "coast",
+              "score": 0.255
+            }
+          ],
+          "chosenLabel": "still_water",
+          "selectedWord": {
+            "slot": 3,
+            "text": "quiet"
+          }
+        }
+      }
+    },
+    {
+      "t": 8390,
+      "type": "association",
+      "data": {
+        "imageRound": 2,
+        "term": "stillness"
+      }
+    },
+    {
+      "t": 10750,
+      "type": "level",
+      "data": {
+        "db": null
+      }
+    },
+    {
+      "t": 13300,
+      "type": "end",
+      "data": {}
+    }
+  ]
+}

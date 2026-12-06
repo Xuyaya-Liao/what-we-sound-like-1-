@@ -5,6 +5,24 @@
 export const CONFIG = {
   // Process one chunk of sound every N seconds (step 3)
   roundSeconds: 5,
+  musicSeconds: 90,
+  musicVolume: 0.66,
+
+  // A round can end EARLY, as soon as the visitor pauses after saying something
+  // (2026-11-27, src/audio/segmenter.js): a short sentence then gets its new sound and
+  // image about 2.5 s sooner on average, both screens still together. Only when the
+  // round is at least minSeconds long, has at least speechSeconds louder than
+  // quietBelowDb, ends with pauseSeconds quieter than it, and Whisper and CLAP are free
+  // (so it never makes a round skip). Otherwise, as before, every 5 s.
+  // enabled: false = always 5 s. A noisy room (no pause ever below quietBelowDb) also
+  // falls back to 5 s.
+  roundEnd: {
+    enabled: true,
+    minSeconds: 2.5,
+    pauseSeconds: 0.6,
+    speechSeconds: 0.4,
+    wakeSpeechSeconds: 0.75, // voiced audio needed for the first match after standby
+  },
 
   // Sample rates the two models expect: CLAP wants 48000 Hz, Whisper wants 16000 Hz (step 3)
   soundSampleRate: 48000,
@@ -16,11 +34,7 @@ export const CONFIG = {
   // marked "quiet", raise it. (step 3)
   quietBelowDb: -50,
 
-  // After this many rounds in a row with no words (quiet, or nothing Whisper
-  // recognised), the nature sounds fade out and both screens go back to dark, until
-  // the next words (2026-11-21). 1 = straight away; 2 = a short pause (5 s) doesn't
-  // darken, a longer one does.
-  darkAfterSilentRounds: 2, // about 10 s (was 4, changed 2026-11-23)
+  darkAfterSilentRounds: 2, // return to the resting scene after two rounds without speech
 
   // Microphone settings (step 3). Browsers "clean up" voices by default; for this
   // piece we want the raw timbre, so we only keep echo cancellation, which stops
@@ -44,27 +58,52 @@ export const CONFIG = {
 
   // Speech recognition (step 5): multilingual Whisper, which detects the language itself.
   speech: {
-    // Whisper hears the last 10 s (the previous round + this one), still once every 5 s.
-    // A sentence cut in half at a round boundary is then heard whole the next time.
+    // Since 2026-11-27 Whisper listens CONTINUOUSLY instead of once a round
+    // (src/semantic/speech-stream.js): while someone speaks it transcribes again every
+    // stepSeconds, the words two passes agree on go onto the semantic screen's ring
+    // straight away, and a pause of pauseSeconds ends the sentence (one last pass, every
+    // word in). So words appear while they are being said, and at the end of a round
+    // the text is already there: the sound and image no longer wait for Whisper either.
+    stream: {
+      quietDb: -55,
+      stepSeconds: 0.8, // at least this much new sound between two passes
+      pauseSeconds: 0.5, // this much quiet ends a sentence
+      minSpeechSeconds: 0.18, // Whisper only runs once there is at least this much speech
+      maxWindowSeconds: 9, // a sentence longer than this is cut, keeping…
+      keepSeconds: 2.5, // …this much of its end to hear again (repeated words are dropped)
+      flushWaitSeconds: 2.5, // at the end of a round, wait at most this long for Whisper
+    },
+    // The text the label is chosen from: the words heard in the last listenSeconds
     listenSeconds: 10,
-    // An early look, so the words reach the semantic screen's ring sooner (2026-11-21):
-    // this far into each round, Whisper also hears the last round + the part of this one
-    // collected so far, and any new words go onto the ring straight away. Only the
-    // ring: the sound and the image still change together, at the end of the round.
-    // 0 = off. On the processor ("base · CPU") Whisper is too slow to do this as well
-    // as the full round, so it only runs on the graphics card unless peekOnCpu is true.
-    peekSeconds: 2.5,
-    peekOnCpu: false,
+    // Only these languages (Whisper's codes) may be chosen, so noise is never heard as
+    // Korean, Japanese… (it used to look like garbled text); same list as the ring's,
+    // semanticScreen.ringLanguages. Whisper output in Chinese is turned into simplified
+    // characters (it often writes traditional ones), with opencc-js.
+    simplifiedChinese: true,
+    openccUrl: "https://cdn.jsdelivr.net/npm/opencc-js@1.4.2/dist/esm/t2cn.js",
     // Which Whisper to use. The first one this computer can run is used:
-    //   gpu: "small" on the graphics card (WebGPU). Much more accurate, ~1–2 s per round.
+    //   gpu: "small" on the graphics card (WebGPU). Much more accurate, ~1 s per pass.
     //        Needs a browser with WebGPU and a GPU that does 16-bit maths ("shader-f16").
     //   cpu: "base" on the processor. Works everywhere, less accurate, ~2.5–3.5 s.
     // dtype is how strongly each part is compressed: fp16 = 16-bit, q4 / q8 = 4- / 8-bit.
+    // 2026-11-27: the GPU decoder (the part that writes the words) is now 16-bit instead
+    // of 4-bit: noticeably fewer wrong words, for 72 MB more to download (294 vs 222 MB).
     gpu: {
       model: "onnx-community/whisper-small",
       device: "webgpu",
-      dtype: { encoder_model: "fp16", decoder_model_merged: "q4" },
+      dtype: { encoder_model: "fp16", decoder_model_merged: "fp16" },
       name: "small · GPU",
+    },
+    // A much more accurate Whisper for a strong graphics card: large-v3-turbo, about
+    // 540 MB to download, and each pass several times slower than small. Not tested on
+    // the exhibition computer yet: set useTurbo to true to try it (the debug panel then
+    // says "large-v3-turbo · GPU", and shows how long each pass takes).
+    useTurbo: false,
+    gpuTurbo: {
+      model: "onnx-community/whisper-large-v3-turbo",
+      device: "webgpu",
+      dtype: { encoder_model: "q4f16", decoder_model_merged: "q4f16" },
+      name: "large-v3-turbo · GPU",
     },
     cpu: {
       model: "onnx-community/whisper-base",
@@ -126,6 +165,29 @@ export const CONFIG = {
     radialReach: 0.06, // maximum outward extension in the same units
   },
 
+  // The layout (2026-11-30): "both" = one window, the sound screen on the left and the
+  // semantic screen on the right; "sound" = the sound screen alone (the semantic screen
+  // then in semantic.html on a second display). ?view=sound / ?view=both in the address
+  // bar overrides this for one visit.
+  view: "both",
+
+  // How visible the border of every HUD box is, on both screens (the sound screen's
+  // candidates, the semantic screen's labels and words); the text inside keeps its own.
+  // 1 = as drawn until 2026-11-30, when they were turned down.
+  hud: {
+    boxOpacity: 0.5, // every box but the gold one
+    chosenBoxOpacity: 0.75, // the gold one (the sound playing, the chosen label, the heaviest word)
+  },
+
+  // In the "both" layout, the live input spectrum lies across the middle of the window,
+  // from the edge of the sound screen's vector ring to the edge of the semantic screen's
+  // ring of words (src/views/bridge.js). Sizes are fractions of a screen's shorter side.
+  bridge: {
+    gap: 0.02, // the space left between it and each circle
+    reach: 0.056, // how far the loudest band extends above and below the line
+    fadePower: 1.4, // how quickly it fades from the middle to its ends (higher = sooner)
+    lineAlpha: 0.35, // the thin line along it, at its middle
+  },
   // The sound screen (step 2 of DESIGN-two-screens.md, src/views/sound/sound-view.js).
   // Sizes are fractions of the screen's shorter side.
   soundScreen: {
@@ -158,18 +220,23 @@ export const CONFIG = {
     // middle and its spectrum as bars, mirrored (src/views/sound/sound-view.js)
     playingBoxWidth: 200, // at least this big, so there is room for it
     playingBoxHeight: 86,
-    // The chosen sound's own vector (2026-11-24): the same kind of ring as the voice's,
-    // same dimension order and scale, so the two shapes can be compared. It never
-    // changes for a given sound, so it holds still (only its rays breathe).
-    //   · behind the playing box, as a ring round it; chosenRingReach is its rays'
-    //     length, as a fraction of its radius (which follows the box's size)
-    //   · on the voice's ring, as a faint dashed gold outline of the same shape, at
-    //     compareOutline opacity (0 = off): where the two outlines bulge together is
-    //     where the voice and the sound agree
-    chosenRingSize: 0.92, // its radius, as a fraction of the box's half-width (was ~1.1, a little smaller 2026-11-24)
-    chosenRingReach: 0.32,
-    chosenRingGrowSeconds: 1, // the ring grows out of its bare circle when the sound is chosen
-    compareOutline: 0.55,
+    // Under every candidate box, very faint, that sound's own CLAP vector as a ring (the
+    // same drawing as the voice's ring, still: a library sound's vector never changes),
+    // white → red like its box, gold for the chosen one (2026-11-30)
+    boxRing: {
+      size: 0.92, // its radius, as a fraction of the box's longer half
+      reach: 0.32, // how far its rays reach, as a fraction of its radius
+      alpha: 0.7, // how visible, for the other candidates (0.3, then 0.5, were too faint)…
+      chosenAlpha: 1, // …and for the chosen one: as clear as it was on 2026-11-24
+    },
+    ringGrowSeconds: 1, // each ring grows out of its bare circle as its box appears
+    showSpectrum: false, // the live input spectrum in the very middle (hidden; see bridge.js)
+    // The chosen sound's shape, faint and gold, UNDER the voice's ring (a thin dashed
+    // outline at a fixed scale): where the two outlines bulge together is
+    // where the voice and the sound agree. compareOutline is its opacity (0 = off; it was
+    // 0.55 on 2026-11-24, too busy; 0.3 and underneath on 2026-11-30, then clearer
+    // again the same day)
+    compareOutline: 0.60,
     // The candidate sounds. Each sound category has its own fixed direction around
     // the ring (the order of config/sound-categories.json, clockwise from the top), so
     // over time "rain lives up and to the right". The most similar candidate sits
@@ -225,7 +292,7 @@ export const CONFIG = {
     // further, so an image that fits badly arrives more chaotically. Its own
     // grid (dissolveGrid), always fine and NOT scaled by mismatch, so even a very
     // mismatched image arrives in small, quick pieces rather than big slow ones.
-    transitionSeconds: 1.6,
+    transitionSeconds: 1.15,
     dissolveGrid: 9,
 
     // How long mismatch takes to glide (most of the way, ~63%) to a new value,
@@ -300,7 +367,7 @@ export const CONFIG = {
     // dissolving over) are ever kept in graphics memory — see src/views/semantic/semantic-view.js
     // — so a whole visit's worth of images never piles up. 1 = one shader pixel
     // per CSS pixel; higher looks sharper but costs the graphics card more.
-    maxImageSide: 2048,
+    maxImageSide: 1600,
     pixelDensity: 1,
   },
 
@@ -358,7 +425,8 @@ export const CONFIG = {
   // whenever a round chose no new sound).
   playback: {
     textureMix: 0.35, // maximum granular wet mix at mismatch 1; at least 65% remains dry
-    volume: 0.7, // 0 = silent, 1 = full (two sounds overlap while crossfading, so leave some room)
+    volume: 1.85, // master gain for matched nature sounds (1 is unity)
+    wakeFadeSeconds: 0.75, // reveal the first match after standby sooner
     fadeSeconds: 2.5, // fade-in of each new sound
     fadeOutSeconds: 3.2, // fade-out of the sound before it, starting as the new one fades in
   },

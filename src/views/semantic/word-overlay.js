@@ -31,15 +31,31 @@
 // their middle; it looked rough; and there were too few labels.
 
 import { CONFIG } from "../../config.js";
-import { boxEdge, boxFrame, boxSize, drawBox, goldColour, hashFloat, hashSeed, mismatchColour, mix, softGlow } from "../hud-kit.js";
+import { closestWordSlot } from "../../semantic/words.js";
+import { borderOpacity, boxEdge, boxFrame, boxSize, drawBox, goldColour, hashFloat, hashSeed, labelBoxWidth, mismatchColour, mix, softGlow } from "../hud-kit.js";
 
 const LINK_BEATS_PER_SECOND = 4;
 const MARGIN = 0.06; // keep label boxes this far (fraction of the shorter side) from the edges
-const FONT = '"Courier New", monospace';
-const WORD_FONT_PX = 18; // 13 until 2026-11-21: too hard to read from a distance
+const WORD_FONT = '"Italianno", "ZCOOL XiaoWei", "Microsoft YaHei", "PingFang SC", sans-serif';
+const HAN = /\p{Script=Han}/u;
+const WORD_FONT_PX = 24;
+const ASSOCIATION_FONT_PX = 24;
+const WORD_CHAR_WIDTH = 11;
 const WORD_STRETCH = 1.15; // the words' letters drawn this much wider…
 const WORD_SQUASH = 0.85; // …and this much flatter than the font (2026-11-21)
 const MAX_WORD_CHARS = 12; // longer words are cut short with "…", so a ray never runs off screen
+
+void document.fonts.load(`${WORD_FONT_PX}px "Italianno"`).catch(console.warn);
+
+let chineseFontLoad;
+let chineseFontSettled = false;
+
+function loadChineseFont() {
+  // Load the larger typeface only when Chinese text appears.
+  chineseFontLoad ??= document.fonts.load(`${WORD_FONT_PX}px "ZCOOL XiaoWei"`, "中文")
+    .catch(console.warn)
+    .finally(() => { chineseFontSettled = true; });
+}
 
 export function createWordOverlay(container) {
   const settings = CONFIG.semanticScreen;
@@ -72,7 +88,10 @@ export function createWordOverlay(container) {
     const density = Math.min(2, window.devicePixelRatio || 1);
     canvas.width = Math.round(width * density);
     canvas.height = Math.round(height * density);
-    for (const round of rounds) layOut(round.boxes); // the boxes' places depend on the size
+    for (const round of rounds) {
+      layOut(round.boxes); // the boxes' places depend on the size
+      round.associationLayout = undefined;
+    }
   }
   resize();
 
@@ -85,11 +104,14 @@ export function createWordOverlay(container) {
 
   // The slot whose word is most similar to this label (-1 if the ring is empty)
   function closestSlot(labelIndex) {
-    let best = -1;
-    for (let slot = 0; slot < count; slot++) {
-      if (slots[slot] && (best < 0 || weightOf(slot, labelIndex) > weightOf(best, labelIndex))) best = slot;
-    }
-    return best;
+    return closestWordSlot(slots, labelIndex);
+  }
+
+  function updateBoxedSlot() {
+    const selected = rounds[0]?.selectedWord;
+    boxedSlot = selected && slots[selected.slot]?.sourceText === selected.text
+      ? selected.slot
+      : closestSlot(chosenIndex);
   }
 
   // Places a round's boxes, one at a time (the chosen one first): each tries many
@@ -100,7 +122,7 @@ export function createWordOverlay(container) {
   // the screen's edges once there were ten boxes, and they ended up stacked.)
   function layOut(boxes) {
     const { short, radius, reach } = geometry();
-    const ringOuter = radius + reach + WORD_FONT_PX * MAX_WORD_CHARS * 0.6 + 16;
+    const ringOuter = radius + reach + WORD_CHAR_WIDTH * MAX_WORD_CHARS + 16;
     const marginPx = short * MARGIN;
     const placed = [];
     const ordered = [...boxes].sort((a, b) => b.chosen - a.chosen);
@@ -148,29 +170,38 @@ export function createWordOverlay(container) {
     // in one after another, in the order they were said.
     setWords({ labels, slots: incoming, added = [] }) {
       labelIds = labels ?? labelIds;
+      if (!chineseFontLoad && incoming.some((word) => word && HAN.test(word.text))) loadChineseFont();
       const now = performance.now();
       const order = new Map(added.map((slot, i) => [slot, i]));
       slots = incoming.map((word, slot) => {
         if (!word) return null;
         const old = slots[slot];
-        const isNew = order.has(slot) || !old || old.text !== word.text;
+        const isNew = !old || old.sourceText !== word.text ||
+          (order.has(slot) && !old.draft && !word.draft);
         if (isNew) shownWeights[slot] = 0; // a new word's ray grows out from the circle
         const text = [...word.text].length > MAX_WORD_CHARS ? `${[...word.text].slice(0, MAX_WORD_CHARS - 1).join("")}…` : word.text;
-        return { ...word, text, since: isNew ? now + (order.get(slot) ?? 0) * settings.newWordSeconds * 1000 : old.since };
+        return { ...word, text, sourceText: word.text, since: isNew ? now + Math.min(180, (order.get(slot) ?? 0) * 35) : old.since };
       });
-      if (chosenIndex >= 0) boxedSlot = closestSlot(chosenIndex);
+      const current = rounds[0];
+      if (current?.selectedWord && order.has(current.selectedWord.slot)) {
+        current.selectedWord = undefined;
+        current.association = undefined;
+        current.associationLayout = undefined;
+      }
+      updateBoxedSlot();
     },
 
     // An image was chosen: its label, and the local ranking (for the other labels
     // and every label's size). Returns where the chosen label's box is, as a
     // fraction of the screen (0–1, 0–1), so the image can spread out from there.
     // file: the chosen image, shown small inside the chosen label's box (2026-11-24)
-    addRound({ chosenLabel, labelCandidates = [] }, file) {
+    addRound({ chosenLabel, labelCandidates = [], selectedWord }, file, imageRound) {
       const thumbnail = file ? loadThumbnail(file) : undefined;
       const now = performance.now();
       for (const round of rounds) round.endedAt ??= now;
       chosenIndex = labelIds.indexOf(chosenLabel);
-      boxedSlot = chosenIndex >= 0 ? closestSlot(chosenIndex) : -1;
+      if (selectedWord && slots[selectedWord.slot]?.sourceText !== selectedWord.text) selectedWord = undefined;
+      boxedSlot = selectedWord?.slot ?? closestSlot(chosenIndex);
       for (let slot = 0; slot < count; slot++) boxLuck[slot] = Math.random();
 
       // Which labels to show: the chosen one, half of the others from the top of the
@@ -216,10 +247,10 @@ export function createWordOverlay(container) {
         const index = labelIds.indexOf(entry.id);
         // Sized by weight, but never too small for its two lines of text
         const size = boxSize(weight(entry), chosen, seed);
-        const textWidth = (entry.id.length + 1) * (chosen ? 7.4 : 6.8) + 10;
+        const label = `semantic.${entry.id.replaceAll("_", " ")}`;
         return {
           // The chosen box is at least big enough for the image's thumbnail
-          width: Math.max(size.width, textWidth, chosen && thumbnail ? settings.chosenBoxWidth : 0),
+          width: Math.max(size.width, labelBoxWidth(ctx, label, chosen), chosen && thumbnail ? settings.chosenBoxWidth : 0),
           height: Math.max(size.height, 34, chosen && thumbnail ? settings.chosenBoxHeight : 0),
           thumbnail: chosen ? thumbnail : undefined,
           id: entry.id,
@@ -230,15 +261,23 @@ export function createWordOverlay(container) {
           distance: mix(0.15, 0.95, hashFloat(seed + 7.3)),
           opacity: chosen ? 1 : mix(0.65, 0.9, hashFloat(seed + 1.1)),
           appearsAfter: chosen ? 0 : 0.15 + hashFloat(seed + 2.9) * 0.6,
-          label: entry.id.replaceAll("_", " "),
+          label,
           sublabel: entry.score.toFixed(3),
         };
       });
       layOut(boxes);
       boxes.sort((a, b) => a.chosen - b.chosen); // the chosen one on top
-      rounds = [{ since: now, boxes }, ...rounds].slice(0, 2);
+      rounds = [{ since: now, boxes, imageRound, selectedWord }, ...rounds].slice(0, 2);
       const chosenBox = boxes.at(-1);
       return { x: chosenBox.x / width, y: chosenBox.y / height };
+    },
+
+    setAssociation({ imageRound, term }) {
+      const round = rounds[0];
+      if (!round || round.endedAt !== undefined || round.imageRound !== imageRound || !round.selectedWord) return;
+      if (round.association !== term) round.associationLayout = undefined;
+      round.association = term;
+      if (HAN.test(term)) loadChineseFont();
     },
 
     reset() {
@@ -284,8 +323,14 @@ export function createWordOverlay(container) {
           const place = boxFrame(box, box.x, box.y, width, height, t, fade);
           const misfit = soundCategory ? 1 - match(soundCategory, box.id) : 0;
           const slot = box.chosen ? boxedSlot : box.labelIndex >= 0 ? closestSlot(box.labelIndex) : -1;
-          if (current && ends[slot]) drawLink(box, place, ends[slot], misfit, t);
-          places.push([box, place, misfit]);
+          places.push([box, place, misfit, ends[slot]]);
+        }
+        if (current) {
+          for (const [box, place, misfit, end] of places) {
+            if (!end) continue;
+            const hasAssociation = box.chosen && boxedSlot === round.selectedWord?.slot && round.association;
+            if (!hasAssociation || !drawAssociation(place, end, round, places)) drawLink(box, place, end, misfit, t);
+          }
         }
         for (const [box, place, misfit] of places) {
           const gold = box.chosen && current;
@@ -334,7 +379,7 @@ export function createWordOverlay(container) {
     // Weights relative to this round's chosen label: the heaviest word's ray is as
     // long as rayReach, the lightest a fifth of it. Rays ease to new lengths.
     const weights = slots.map((word, slot) => (word && chosenIndex >= 0 ? weightOf(slot, chosenIndex) : 0));
-    const present = weights.filter((_, slot) => slots[slot]);
+    const present = weights.filter((w, slot) => slots[slot] && Number.isFinite(w));
     const top = Math.max(...present, 0);
     const bottom = Math.min(...present, 0);
     const span = top - bottom || 1;
@@ -344,11 +389,13 @@ export function createWordOverlay(container) {
     ctx.translate(centreX, centreY);
 
     // A soft dark disc behind the whole ring, fading out at its edge
-    const discRadius = radius + reach + WORD_FONT_PX * MAX_WORD_CHARS * 0.6;
+    const discRadius = radius + reach + WORD_CHAR_WIDTH * MAX_WORD_CHARS;
     const disc = ctx.createRadialGradient(0, 0, radius * 0.4, 0, 0, discRadius);
-    disc.addColorStop(0, "rgba(3, 6, 8, 0.55)");
-    disc.addColorStop(0.75, "rgba(3, 6, 8, 0.35)");
-    disc.addColorStop(1, "rgba(3, 6, 8, 0)");
+    // Pure black, so on the dark screen it adds no tint (it was a bluish (3, 6, 8), which
+    // lit up the black round the ring: 2026-11-27); on a photo it dims just the same
+    disc.addColorStop(0, "rgba(0, 0, 0, 0.55)");
+    disc.addColorStop(0.75, "rgba(0, 0, 0, 0.35)");
+    disc.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = disc;
     ctx.beginPath();
     ctx.arc(0, 0, discRadius, 0, 2 * Math.PI);
@@ -402,7 +449,8 @@ export function createWordOverlay(container) {
       ctx.stroke();
       if (!word || now < word.since) continue;
 
-      const relative = chosenIndex >= 0 ? (weights[slot] - bottom) / span : 0.5;
+      const relative = chosenIndex >= 0 && Number.isFinite(weights[slot]) ? (weights[slot] - bottom) / span : 0.5;
+      if (!Number.isFinite(shownWeights[slot])) shownWeights[slot] = 0.5;
       shownWeights[slot] += (relative - shownWeights[slot]) * (1 - Math.exp(-dt / 0.25));
       const shownRelative = shownWeights[slot];
       const length = reach * mix(0.2, 1, shownRelative);
@@ -426,7 +474,7 @@ export function createWordOverlay(container) {
       const start = radius + length + 6;
       const flip = cos < -1e-6;
       // The letters are drawn wider and flatter than the font (WORD_STRETCH, WORD_SQUASH)
-      ctx.font = `${boxed ? "bold " : ""}${WORD_FONT_PX}px ${FONT}`;
+      ctx.font = `${WORD_FONT_PX}px ${WORD_FONT}`;
       const textWidth = ctx.measureText(word.text).width * WORD_STRETCH;
       ctx.save();
       ctx.rotate(flip ? angle + Math.PI : angle);
@@ -453,7 +501,7 @@ export function createWordOverlay(container) {
         const boxHeight = WORD_FONT_PX * WORD_SQUASH + 12;
         ctx.strokeStyle = boxed ? goldColour(1) : "#fff";
         ctx.lineWidth = boxed ? 1.6 : 1;
-        ctx.globalAlpha = boxAlpha;
+        ctx.globalAlpha = boxAlpha * borderOpacity(boxed); // all box borders: CONFIG.hud
         if (boxed) softGlow(ctx);
         ctx.strokeRect(left - 6 + jitter(1), -boxHeight / 2 + jitter(2), textWidth + 12, boxHeight);
         noGlow();
@@ -492,6 +540,104 @@ export function createWordOverlay(container) {
     ctx.beginPath();
     ctx.arc(end.x, end.y, box.chosen ? 2.6 : 1.6, 0, 2 * Math.PI);
     ctx.fill();
+  }
+
+  // Choose the route once. Store the bend in the line's own coordinates so it
+  // follows the endpoints by rotation and scale, keeping its angle and side.
+  function layoutAssociation(place, end, term, places) {
+    const edge = boxEdge(place, end.x, end.y);
+    const dx = end.x - edge.x;
+    const dy = end.y - edge.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 6) return;
+    const textWidth = Math.min(ctx.measureText(term).width, width * 0.6);
+    const textHeight = ASSOCIATION_FONT_PX;
+    const middle = { x: (edge.x + end.x) / 2, y: (edge.y + end.y) / 2 };
+    const normalX = -dy / length;
+    const normalY = dx / length;
+    const offset = Math.min(47, Math.max(22, 0.23 * length));
+    const clearance = (Math.abs(normalX) * textWidth + Math.abs(normalY) * textHeight) / 2 + 7;
+    const clamp = (value, margin, limit) => Math.max(margin, Math.min(limit - margin, value));
+    const candidates = [1, -1, 1.5, -1.5].map((side) => {
+      const bend = {
+        x: clamp(middle.x + side * normalX * offset, 8, width),
+        y: clamp(middle.y + side * normalY * offset, 8, height),
+      };
+      const rawX = bend.x + Math.sign(side) * normalX * clearance;
+      const rawY = bend.y + Math.sign(side) * normalY * clearance;
+      const x = clamp(rawX, textWidth / 2 + 8, width);
+      const y = clamp(rawY, textHeight / 2 + 8, height);
+      let cost = 4 * Math.hypot(rawX - x, rawY - y) + Math.abs(side) * 3;
+      for (const [, box] of places) {
+        const overlapX = (textWidth + box.width) / 2 + 5 - Math.abs(x - box.x);
+        const overlapY = (textHeight + box.height) / 2 + 5 - Math.abs(y - box.y);
+        if (overlapX > 0 && overlapY > 0) cost += overlapX * overlapY;
+      }
+      if (Math.abs(x - end.x) < textWidth / 2 + 10 && Math.abs(y - end.y) < textHeight / 2 + 10) cost += 1000;
+      return { bend, x, y, cost };
+    });
+    const label = candidates.reduce((best, item) => item.cost < best.cost ? item : best);
+    const from = boxEdge(place, label.bend.x, label.bend.y);
+    const chordX = end.x - from.x;
+    const chordY = end.y - from.y;
+    const chordSquared = chordX * chordX + chordY * chordY;
+    if (chordSquared < 36) return;
+    const bendX = label.bend.x - from.x;
+    const bendY = label.bend.y - from.y;
+    return {
+      portX: (from.x - place.x) / place.width,
+      portY: (from.y - place.y) / place.height,
+      along: (bendX * chordX + bendY * chordY) / chordSquared,
+      across: (bendY * chordX - bendX * chordY) / chordSquared,
+      labelOffsetX: label.x - label.bend.x,
+      labelOffsetY: label.y - label.bend.y,
+      textWidth,
+    };
+  }
+
+  function drawAssociation(place, end, round, places) {
+    // Measure the Chinese word before fixing the route for this round.
+    if (!chineseFontSettled && HAN.test(round.association)) return false;
+    ctx.save();
+    ctx.font = `${ASSOCIATION_FONT_PX}px ${WORD_FONT}`;
+    const layout = (round.associationLayout ??= layoutAssociation(place, end, round.association, places));
+    if (!layout) {
+      ctx.restore();
+      return false;
+    }
+    const from = {
+      x: place.x + layout.portX * place.width,
+      y: place.y + layout.portY * place.height,
+    };
+    const dx = end.x - from.x;
+    const dy = end.y - from.y;
+    const bendX = from.x + layout.along * dx - layout.across * dy;
+    const bendY = from.y + layout.along * dy + layout.across * dx;
+    const textMargin = layout.textWidth / 2 + 8;
+    const textX = Math.max(textMargin, Math.min(width - textMargin, bendX + layout.labelOffsetX));
+    const textMarginY = ASSOCIATION_FONT_PX / 2 + 8;
+    const textY = Math.max(textMarginY, Math.min(height - textMarginY, bendY + layout.labelOffsetY));
+
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = goldColour(place.opacity * 0.9);
+    ctx.lineWidth = 1.8;
+    softGlow(ctx);
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(bendX, bendY);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+    noGlow();
+    ctx.fillStyle = goldColour(place.opacity);
+    ctx.beginPath();
+    ctx.arc(end.x, end.y, 2.6, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(round.association, textX, textY, layout.textWidth);
+    ctx.restore();
+    return true;
   }
 
   function noGlow() {

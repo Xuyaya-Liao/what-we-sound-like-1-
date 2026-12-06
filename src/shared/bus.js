@@ -22,6 +22,7 @@
 //   words       the whole ring of words: { labels, language, slots: [{ text, scores }
 //               or null], added: [slots just filled] } (src/semantic/words.js)
 //   image       an image was chosen: its file, label, mismatch, and the round's candidates
+//   association { imageRound, term }: the LLM word for the selected image link
 //   dark        no words for a while: sounds fade, both screens go back to dark
 //   reset       a new visitor (Begin)        end   the recording has finished
 // And between a screen and the engine:
@@ -30,7 +31,7 @@
 //                     opened late doesn't wait for the next round
 
 const CHANNEL_NAME = "wwsl-screens";
-const KEPT_FOR_LATECOMERS = new Set(["matchTable", "sound", "mismatch", "transcript", "words", "image"]);
+const KEPT_FOR_LATECOMERS = new Set(["matchTable", "sound", "mismatch", "transcript", "words", "image", "association"]);
 
 // The engine side: returns publish(type, data). Remembers the latest message of each
 // kind above, and answers every screen's "hello" with them.
@@ -39,6 +40,9 @@ export function createPublisher(bus, { onPublish } = {}) {
   const latest = {};
   bus.on("hello", ({ id }) => bus.publish("snapshot", { ...latest, to: id }));
   return (type, data = {}) => {
+    if(type==="semanticDark"||type==="end") for(const key of ["words","image","association","transcript","mismatch"])delete latest[key];
+    if (type === "image") delete latest.association;
+    if (type === "association" && (!Number.isInteger(data.imageRound) || latest.image?.imageRound !== data.imageRound)) return;
     if (KEPT_FOR_LATECOMERS.has(type)) latest[type] = data;
     // After these, a screen opening late should find the screens empty too
     if (type === "dark" || type === "reset") {

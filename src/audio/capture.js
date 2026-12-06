@@ -1,25 +1,20 @@
-// capture.js: turns a live sound source into a stream of 5-second segments.
+// capture.js: turns a live sound source into a stream of rounds (segments).
 //
 // The source is either the microphone, or a recording (played back in real time,
 // as if someone were speaking it into the microphone). Both go through exactly
 // the same path, so a recording is a repeatable stand-in for a visitor.
 //
-//   source ──▶ collector (capture-worklet.js) ──batches──▶ here ──every 5 s──▶ onSegment()
-//                                                          └─────────────────▶ onLevel()  (live loudness, ~25×/s)
+//   source ──▶ collector (capture-worklet.js) ──batches──▶ segmenter.js ──every 5 s, or at a pause──▶ onSegment()
+//                                                    └──────────────────────────────────────────────▶ onLevel()  (live loudness, ~25×/s)
 //
-// Segments are cut by counting samples, not with a timer: every segment holds
-// exactly 5 seconds of sound, even if the page was briefly busy.
+// Rounds are cut by counting samples, not with a timer: a full round holds exactly
+// 5 seconds of sound, even if the page was briefly busy. Since 2026-11-27 a round
+// can also end early, when the visitor pauses after speaking (see segmenter.js).
 
 import { CONFIG } from "../config.js";
+import { createSegmenter, levelDb } from "./segmenter.js";
 
-// Loudness in decibels relative to full scale (dBFS): 0 is the loudest possible,
-// -20 is normal speech close to a laptop mic, -60 and below is a quiet room.
-export function levelDb(samples) {
-  let sum = 0;
-  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-  const rms = Math.sqrt(sum / samples.length);
-  return rms > 0 ? 20 * Math.log10(rms) : -Infinity;
-}
+export { levelDb };
 
 // Below this, a microphone is sending (almost) pure zeros: not a quiet room,
 // which is around -60 dB, but no signal at all. Usually the wrong device,
@@ -40,13 +35,15 @@ const contextsWithWorklet = new WeakSet();
 //   recording: a File or a URL string to play instead of the microphone (optional)
 //   deviceId: which microphone to use (optional; the browser's default otherwise)
 //   loop: play the recording over and over (for long tests; optional)
-//   onSegment(segment): called every roundSeconds with { index, startSec, samples, sampleRate, levelDb, quiet }
+//   onSegment(segment): called at the end of every round with { index, startSec, seconds,
+//     endSample, samples, soundWindow, sampleRate, levelDb, quiet, endedBy } (see segmenter.js)
 //   onLevel(db): called many times a second with the current loudness, for meters and visuals
+//   onSamples(batch, sampleRate): every batch of raw samples, as it arrives (before
+//     onSegment, so whatever reads them has seen a round's last batch when it ends)
 //   onEnd(): called when a recording has finished playing
+//   canCutEarly(): true when a round may end early at a pause right now
 // Returns an object with stop(), plus details for the debug panel.
-//   onPeek(peek): called once partway through each segment (CONFIG.speech.peekSeconds)
-//     with { samples, sampleRate, levelDb }: the part of the segment collected so far
-export async function startCapture({ context, recording, deviceId, loop = false, onSegment, onPeek, onLevel, onSamples, onEnd }) {
+export async function startCapture({ context, recording, sharedStream, music = false, deviceId, loop = false, onSegment, onLevel, onSamples, onEnd, canCutEarly }) {
   // The AudioContext runs at its own sample rate (usually 48000, sometimes 44100).
   // Resampling to what each model needs happens later, in resample.js.
   if (!contextsWithWorklet.has(context)) {
@@ -70,7 +67,22 @@ export async function startCapture({ context, recording, deviceId, loop = false,
   let player;
   let label;
   let microphone; // details about the microphone in use, for the debug panel
-  if (recording) {
+  let sharedSource, sharedEnded, musicGain;
+  if (sharedStream) {
+    stream=sharedStream;
+    const track=stream.getAudioTracks().find(t=>t.readyState==="live");
+    if(!track)throw Error("Shared audio ended.");
+    sharedSource=context.createMediaStreamSource(new MediaStream([track]));
+    sharedSource.connect(collector);
+    if (track.getSettings().suppressLocalAudioPlayback === true) {
+      musicGain = context.createGain();
+      musicGain.gain.value = CONFIG.musicVolume;
+      sharedSource.connect(musicGain).connect(context.destination);
+    }
+    label="Shared tab: "+track.label;
+    sharedEnded=()=>onEnd?.();
+    for(const t of stream.getTracks())t.addEventListener("ended",sharedEnded,{once:true});
+  } else if (recording) {
     // A recording: decode it, play it into the collector AND to the speakers,
     // so you can hear what is being analysed.
     const bytes = typeof recording === "string"
@@ -80,7 +92,9 @@ export async function startCapture({ context, recording, deviceId, loop = false,
     player.buffer = await context.decodeAudioData(bytes);
     player.loop = loop; // when looping, it never ends (onended below is never called)
     player.connect(collector);
-    player.connect(context.destination);
+    musicGain = context.createGain();
+    musicGain.gain.value = music ? CONFIG.musicVolume : 1;
+    player.connect(musicGain).connect(context.destination);
     player.onended = () => {
       flush(); // hand over the last, shorter piece too
       onEnd?.();
@@ -101,64 +115,25 @@ export async function startCapture({ context, recording, deviceId, loop = false,
     label = `Microphone: ${track.label || "unknown device"}${track.muted ? " (muted by the system)" : ""}`;
   }
 
-  // ---- Collect batches into 5-second segments ----
-  const segmentLength = Math.round(CONFIG.roundSeconds * context.sampleRate);
-  let pending = []; // batches waiting to become a segment
-  let pendingLength = 0;
-  let index = 0;
-  let consumed = 0; // samples already handed over in earlier segments
-
-  // Halfway through a segment, onPeek gets what has been collected so far (see
-  // CONFIG.speech.peekSeconds), so the words can reach the screen before the round ends
-  const peekLength = Math.round((CONFIG.speech.peekSeconds || 0) * context.sampleRate);
-  let peeked = false;
+  // ---- Cut the batches into rounds (segmenter.js): every 5 s, or earlier at a pause ----
+  const segmenter = createSegmenter({
+    sampleRate: context.sampleRate,
+    roundSeconds: CONFIG.roundSeconds,
+    quietDb: CONFIG.quietBelowDb,
+    early: CONFIG.roundEnd,
+    canCutEarly,
+    onSegment,
+  });
 
   collector.port.onmessage = ({ data: batch }) => {
     onLevel?.(levelDb(batch));
     onSamples?.(batch, context.sampleRate);
-    pending.push(batch);
-    pendingLength += batch.length;
-    while (pendingLength >= segmentLength) emit(segmentLength);
-    if (onPeek && peekLength && !peeked && pendingLength >= peekLength && peekLength < segmentLength) {
-      peeked = true;
-      const samples = joinPending();
-      onPeek({ samples, sampleRate: context.sampleRate, levelDb: levelDb(samples) });
-    }
+    segmenter.push(batch);
   };
-
-  function joinPending() {
-    const joined = new Float32Array(pendingLength);
-    let at = 0;
-    for (const batch of pending) {
-      joined.set(batch, at);
-      at += batch.length;
-    }
-    return joined;
-  }
-
-  // Glue the waiting batches together, cut off one segment, keep the leftover.
-  function emit(length) {
-    const joined = joinPending();
-    const samples = joined.slice(0, length);
-    pending = [joined.slice(length)];
-    pendingLength = joined.length - length;
-    peeked = false; // the next segment gets its own peek
-
-    const db = levelDb(samples);
-    onSegment({
-      index: index++,
-      startSec: consumed / context.sampleRate,
-      samples,
-      sampleRate: context.sampleRate,
-      levelDb: db,
-      quiet: db < CONFIG.quietBelowDb,
-    });
-    consumed += length;
-  }
 
   // At the end of a recording, pass on what's left if it's at least 1 second long.
   function flush() {
-    if (pendingLength >= context.sampleRate) emit(pendingLength);
+    segmenter.flush();
   }
 
   return {
@@ -166,8 +141,13 @@ export async function startCapture({ context, recording, deviceId, loop = false,
     label,
     microphone,
     sampleRate: context.sampleRate,
+    requestSpeechCut: () => segmenter.requestSpeechCut(),
     // Stops this input. The shared AudioContext keeps running (the nature sound goes on).
     stop() {
+      if(sharedEnded)for(const t of stream.getTracks())t.removeEventListener("ended",sharedEnded);
+      sharedSource?.disconnect();
+      musicGain?.disconnect();
+      mute.disconnect();
       if (player) player.onended = null;
       player?.stop();
       stream?.getTracks().forEach((track) => track.stop()); // turns the mic light off

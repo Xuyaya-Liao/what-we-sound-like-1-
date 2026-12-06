@@ -12,9 +12,14 @@
 // The red is kept on the cool (crimson) side on purpose, so that a half-mismatched
 // pink-red can never be mistaken for the gold (decided 2026-11-20).
 
+import { CONFIG } from "../config.js";
+
 export const BOX_SCALE = 3.5;
 export const BOX_BEATS_PER_SECOND = 6;
 export const JITTER_PIXELS = 5;
+export const LABEL_FONT = '"Schoolbell", "Courier New", monospace';
+
+void document.fonts.load(`12px ${LABEL_FONT}`).catch(console.warn);
 
 // White at mismatch 0, crimson at 1
 export function mismatchColour(mismatch, alpha) {
@@ -65,28 +70,50 @@ export function boxFrame(box, x, y, width, height, t, depth = 1) {
   };
 }
 
+function labelFont(chosen) {
+  return `${chosen ? 12 : 11}px ${LABEL_FONT}`;
+}
+
+export function labelBoxWidth(ctx, label, chosen) {
+  ctx.save();
+  ctx.font = labelFont(chosen);
+  const width = (ctx.measureText(label).width + 8) / 0.92; // fit at the smallest jitter size
+  ctx.restore();
+  return width;
+}
+
 // A box's border and its text. stroke: the border colour (with alpha already in it).
 // box.label: the first line; box.sublabel (optional): a second, quieter line.
 // glow: a faint gold halo round the border (the chosen one)
+// Semantic box borders use CONFIG.hud.boxOpacity (the gold one uses chosenBoxOpacity).
+// The text keeps its own opacity.
 export function drawBox(ctx, box, { x, y, width, height, opacity }, stroke, { glow = false } = {}) {
   const left = x - width / 2;
   const top = y - height / 2;
+  ctx.save();
+  ctx.globalAlpha *= borderOpacity(box.chosen);
   ctx.strokeStyle = stroke;
   ctx.lineWidth = box.chosen ? 2.2 : 1.5;
   if (glow) softGlow(ctx);
   ctx.strokeRect(left, top, width, height);
-  ctx.shadowBlur = 0;
+  ctx.restore();
 
-  ctx.font = `${box.chosen ? 12 : 11}px "Courier New", monospace`;
+  const textWidth = Math.max(1, width - 8);
+  ctx.font = labelFont(box.chosen);
   ctx.textBaseline = "top";
   ctx.textAlign = "left";
   ctx.fillStyle = `rgba(244, 247, 246, ${opacity})`;
-  ctx.fillText(box.label, left + 4, top + 4);
+  ctx.fillText(box.label, left + 4, top + 4, textWidth);
   if (box.sublabel) {
-    ctx.font = '10px "Courier New", monospace';
+    ctx.font = `10px ${LABEL_FONT}`;
     ctx.fillStyle = `rgba(244, 247, 246, ${opacity * 0.6})`;
-    ctx.fillText(box.sublabel, left + 4, top + 18);
+    ctx.fillText(box.sublabel, left + 4, top + 18, textWidth);
   }
+}
+
+// How visible a box's border is (CONFIG.hud): the gold one, and all the others
+export function borderOpacity(chosen) {
+  return chosen ? CONFIG.hud.chosenBoxOpacity : CONFIG.hud.boxOpacity;
 }
 
 // The point on a box's border in the direction of (towardX, towardY), so a line can

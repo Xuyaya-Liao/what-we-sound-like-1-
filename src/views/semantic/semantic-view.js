@@ -27,10 +27,29 @@ import { createWordOverlay } from "./word-overlay.js";
 // Each image is shown a little bigger than the screen, so the slow zoom and the
 // flow never pull an edge into view
 const OVERSCAN = 1.04;
+const SEAM_OVERLAP = 12; // CSS pixels available to the left of the photo panel
+const SEAM_ROWS = [
+  [26, 0], [8, -4], [13, -8], [8, 3], [21, 0], [9, 7], [12, -4],
+  [29, 0], [7, 4], [16, -9], [8, -12], [18, -4], [10, 4], [26, 0],
+  [12, 8], [8, 3], [16, -5], [10, 0], [12, -6], [8, 4],
+];
+
+// Two points per row form pixel steps, with longer flat stretches between clusters.
+function seamClip(height, overlap) {
+  const points = ["100% 100%", "100% 0"];
+  for (let top = 0, row = 0; top < height; row++) {
+    const [rowHeight, offset] = SEAM_ROWS[row % SEAM_ROWS.length];
+    const bottom = Math.min(height, top + rowHeight);
+    const x = Math.round(overlap + (offset * overlap) / SEAM_OVERLAP);
+    points.push(`${x}px ${top}px`, `${x}px ${bottom}px`);
+    top = bottom;
+  }
+  return `polygon(${points.join(", ")})`;
+}
 
 // container: the element to draw in. bus: see src/shared/bus.js.
 // onFirstMessage: called once, when the engine is first heard from (to hide "waiting…")
-export function createSemanticView(container, bus, { onFirstMessage } = {}) {
+export function createSemanticView(container, bus, { onFirstMessage, pixelSeam = false } = {}) {
   const overlay = createWordOverlay(container); // words and labels: a 2D layer drawn over the shader
 
   // What the engine has told us, read every frame by the sketch
@@ -57,14 +76,36 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
   listen("sound", ({ chosen }) => overlay.setSoundCategory(chosen?.category));
   listen("mismatch", ({ value }) => (state.mismatch = value));
   listen("words", (words) => overlay.setWords(words));
-  listen("image", (image) => {
+  let shownImageRound;
+  const associations = new Map();
+  function applyAssociation(association) {
+    if (association.imageRound === shownImageRound) overlay.setAssociation(association);
+    else {
+      associations.set(association.imageRound, association);
+      if (associations.size > 4) associations.delete(associations.keys().next().value);
+    }
+  }
+  function applyImage(image) {
     state.mismatch = image.mismatch;
     if (image.soundCategory) overlay.setSoundCategory(image.soundCategory);
-    const from = overlay.addRound(image.analysis, image.file);
+    const from = overlay.addRound(image.analysis, image.file, image.imageRound);
     origin = [from.x, from.y];
-    showPicture(image.file);
+    shownImageRound = image.imageRound;
+    const association = associations.get(shownImageRound);
+    if (association) {
+      overlay.setAssociation(association);
+      associations.delete(shownImageRound);
+    }
+  }
+  listen("association", applyAssociation);
+  listen("image", (image) => showPicture(image));
+  listen("reset", () => {overlay.reset();showDark(true);});
+  listen("semanticDark", () => {
+    overlay.clear();
+    origin = [0.5, 0.5];
+    state.mismatch = 0;
+    showDark();
   });
-  listen("reset", () => overlay.reset());
   // No words for a while: back to the dark screen (the image dissolves from the
   // centre into the dark background; the words and labels go)
   listen("dark", () => {
@@ -73,23 +114,23 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
     state.mismatch = 0; // a calm dark, not a glitching one
     showDark();
   });
-  listen("end", () => (state.levelDb = -Infinity));
+  listen("end", () => {state.levelDb=-Infinity;overlay.reset();showDark(true);});
   // A screen opened late: the engine's latest state, so it doesn't stay empty until
   // the next round (see bus.js). Only the snapshot answering THIS screen's hello:
   // a screen already running must not re-show its image.
   const id = Math.random().toString(36).slice(2);
-  listen("snapshot", ({ to, matchTable, sound, words, image, mismatch }) => {
+  listen("snapshot", ({ to, matchTable, sound, words, image, mismatch, association }) => {
     if (to !== id) return;
     if (matchTable) overlay.setMatch(createMatchLookup(matchTable));
     if (sound) overlay.setSoundCategory(sound.chosen?.category);
     if (words) overlay.setWords(words);
     if (image) {
-      state.mismatch = image.mismatch;
-      overlay.addRound(image.analysis, image.file);
-      showPicture(image.file);
+      if (association) applyAssociation(association);
+      // A later sound may have changed how well this image fits.
+      showPicture(Number.isFinite(mismatch?.value) && mismatch.label === image.label
+        ? { ...image, mismatch: mismatch.value }
+        : image);
     }
-    // A later sound may have changed how well that image fits
-    if (Number.isFinite(mismatch?.value) && mismatch.label === image?.label) state.mismatch = mismatch.value;
   });
 
   const sketch = (p) => {
@@ -101,13 +142,39 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
     let previous; // the image it is dissolving over
     let transitionSince = 0;
     let spreadFrom = [0.5, 0.5]; // the origin of the spread now under way
-    let requests = 0; // counts showPicture calls, so a slow download can't replace a newer image
+    let pictureRequest;
+    let nextImage;
+    let shownFile;
     let blank; // a 1×1 stand-in for an empty image slot (see setPicture)
+    let overlap = 0;
+    let photoCanvas;
+
+    function photoWidth() {
+      const width = Math.max(1, container.clientWidth);
+      overlap = pixelSeam ? Math.min(SEAM_OVERLAP, Math.round(width * 0.035)) : 0;
+      return width + overlap;
+    }
+
+    function positionPhoto() {
+      if (!pixelSeam) return;
+      photoCanvas.style.left = `${-overlap}px`;
+      photoCanvas.style.clipPath = seamClip(p.height, overlap);
+    }
 
     // The current image dissolves into the dark background, the same way a new image
     // arrives (the shader draws its dark drift where there is no image)
-    showDark = () => {
-      ++requests; // an image still downloading must not appear afterwards
+    showDark = (immediate=false) => {
+      nextImage = undefined;
+      pictureRequest?.abort();
+      pictureRequest = undefined;
+      shownImageRound = undefined;
+      shownFile = undefined;
+      associations.clear();
+      if(immediate){
+        if(previous)forgetTexture(previous.picture);
+        if(current)forgetTexture(current.picture);
+        previous=current=undefined;return;
+      }
       if (!current) return; // already dark
       if (previous) forgetTexture(previous.picture);
       previous = current;
@@ -116,32 +183,80 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
       spreadFrom = origin;
     };
 
-    showPicture = async (file) => {
-      const ticket = ++requests;
-      let picture;
-      try {
-        picture = await p.loadImage(file); // download and decode; "await" waits for it
-      } catch (error) {
-        console.error(`Could not load ${file}:`, error);
+    showPicture = (image) => {
+      nextImage = image;
+      if (!pictureRequest) void loadNextPicture();
+    };
+
+    async function loadNextPicture() {
+      const image = nextImage;
+      nextImage = undefined;
+      if (current && image.file === shownFile) {
+        applyImage(image);
         return;
       }
-      if (ticket !== requests) return; // a newer image was asked for meanwhile
-      shrink(picture);
+      const request = new AbortController();
+      pictureRequest = request;
+      let timeout;
+      try {
+        const picture = await Promise.race([
+          loadPhoto(image.file, request.signal),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(Error("Image loading timed out")), 3500);
+          }),
+        ]);
+        if (pictureRequest !== request) return;
+        shrink(picture);
+        applyImage(image);
+        shownFile = image.file;
 
-      // The outgoing "previous" (two images back) is never drawn again from this
-      // point on — free its graphics memory now, then move the chain along. This
-      // runs with no "await" in between, so no draw() frame can see a texture
-      // freed out from under it (see the comment on forgetTexture, below).
-      if (previous) forgetTexture(previous.picture);
-      previous = current;
-      current = { picture, since: p.millis() };
-      transitionSince = p.millis();
-      spreadFrom = origin; // fixed for this whole spread, even if another round arrives
-    };
+        // Finish one download before taking the latest queued picture. Otherwise
+        // a quick series of transcripts can abort every download before it renders.
+        if (current) {
+          if (previous) forgetTexture(previous.picture);
+          previous = current;
+        }
+        current = { picture, since: p.millis() };
+        transitionSince = p.millis();
+        spreadFrom = origin;
+      } catch (error) {
+        if (!request.signal.aborted) console.error(`Could not load ${image.file}:`, error);
+      } finally {
+        clearTimeout(timeout);
+        request.abort();
+        if (pictureRequest === request) {
+          pictureRequest = undefined;
+          if (nextImage) void loadNextPicture();
+        }
+      }
+    }
+
+    async function loadPhoto(file, signal) {
+      if (typeof createImageBitmap !== "function") return p.loadImage(file);
+      const response = await fetch(file, { signal });
+      if (!response.ok) throw Error(`HTTP ${response.status}`);
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(await response.blob());
+        if (signal.aborted) return;
+        const scale = Math.min(1, CONFIG.visuals.maxImageSide / Math.max(bitmap.width, bitmap.height));
+        const picture = p.createImage(Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale)));
+        picture.drawingContext.drawImage(bitmap, 0, 0, picture.width, picture.height);
+        return picture;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return p.loadImage(file);
+      } finally {
+        bitmap?.close();
+      }
+    }
 
     // "async": setup waits for the shader files to load before draw() starts
     p.setup = async () => {
-      p.createCanvas(container.clientWidth, container.clientHeight, p.WEBGL);
+      const renderer = p.createCanvas(photoWidth(), container.clientHeight, p.WEBGL);
+      photoCanvas = renderer.canvas;
+      if (pixelSeam) photoCanvas.classList.add("seam-photo");
+      positionPhoto();
       p.pixelDensity(CONFIG.visuals.pixelDensity);
       p.noStroke();
       imageShader = await p.loadShader(
@@ -150,7 +265,8 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
       );
       // Follow the container's size (the whole window, or half of it with ?view=both)
       new ResizeObserver(() => {
-        p.resizeCanvas(container.clientWidth, container.clientHeight);
+        p.resizeCanvas(photoWidth(), container.clientHeight, true);
+        positionPhoto();
         overlay.resize();
       }).observe(container);
     };
@@ -181,9 +297,20 @@ export function createSemanticView(container, bus, { onFirstMessage } = {}) {
       const settleT = Math.min(1, Math.max(0, now - transitionSince - transitionMs) / (settings.settleSeconds * 1000));
       const activity = 1 - settleT * (1 - settings.restActivity);
 
+      if (transition >= 1 && previous) {
+        forgetTexture(previous.picture);
+        previous = undefined;
+      }
+      if (!current && !previous) {
+        // Let the CSS scanlines show once the last photo has fully dissolved.
+        p.clear();
+        overlay.draw(performance.now());
+        return;
+      }
       p.shader(imageShader);
       const set = (name, value) => imageShader.setUniform(name, value);
-      set("uResolution", [p.width, p.height]);
+      set("uResolution", [p.width - overlap, p.height]);
+      set("uSeamOverlap", overlap);
       set("uTime", (now / 1000) % 1000); // seconds; wrapped so the numbers stay precise
       set("uEnergy", energy);
       set("uTransition", transition);

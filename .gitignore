@@ -15,3 +15,5 @@ tools/.cache/
 # OS and editor clutter
 .DS_Store
 Thumbs.db
+
+test-audio/

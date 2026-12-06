@@ -69,11 +69,8 @@ export function createSoundChooser({ sounds, voiceMean: referenceVoiceMean }) {
   let round = 0; // counts voice rounds
   let voiceMean = Float32Array.from(referenceVoiceMean); // drifts towards the current visitor
 
-  // How many rounds since this sound was chosen (Infinity if never)
-  const roundsSince = (id) => (lastPlayed.has(id) ? round - lastPlayed.get(id) : Infinity);
-
-  // e.g. never heard: +0.03 · heard 12 rounds ago: +0.015 · heard 24 or more rounds ago: +0.03
-  const bonusFor = (id) => freshBonus * Math.min(1, roundsSince(id) / freshRounds);
+  // Freshness (in rank(), below): e.g. never heard: +0.03 · heard 12 rounds ago: +0.015 ·
+  // heard 24 or more rounds ago: +0.03
 
   // Picks one entry at random, each with probability entry.probability (they add up to 1)
   function draw(entries) {
@@ -85,6 +82,40 @@ export function createSoundChooser({ sounds, voiceMean: referenceVoiceMean }) {
     return entries[entries.length - 1];
   }
 
+  // The ranking and the candidates for a voice, with their chances, without choosing
+  // or changing anything (choose() below, and likely())
+  function rank(query) {
+    const centeredQuery = centered(query, voiceMean);
+    const ranking = sounds
+      .map((sound) => {
+        const raw = similarity(query, sound.vector);
+        const score = centering ? similarity(centeredQuery, sound.centered) : raw;
+        return { sound, score, raw };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, pool);
+
+    // Skip resting sounds. If everything close is resting (rare), fall back to
+    // whatever rested longest. (round + 1: as the next choose() will count it.)
+    const since = (id) => (lastPlayed.has(id) ? round + 1 - lastPlayed.get(id) : Infinity);
+    let awake = ranking.filter((entry) => since(entry.sound.id) > restRounds);
+    if (!awake.length) awake = [...ranking].sort((a, b) => since(b.sound.id) - since(a.sound.id));
+
+    const candidates = awake.slice(0, candidateCount).map((entry) => {
+      const bonus = freshBonus * Math.min(1, since(entry.sound.id) / freshRounds);
+      return { ...entry, bonus, adjusted: entry.score + bonus };
+    });
+
+    // Softmax: weight e^(adjusted / temperature), then each weight's share of the total.
+    // Subtracting the best score first keeps the numbers small; it doesn't change the shares.
+    const best = Math.max(...candidates.map((candidate) => candidate.adjusted));
+    const weights = candidates.map((candidate) => Math.exp((candidate.adjusted - best) / temperature));
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    candidates.forEach((candidate, i) => (candidate.probability = weights[i] / total));
+    candidates.sort((a, b) => b.probability - a.probability);
+    return { centeredQuery, ranking, awake, candidates };
+  }
+
   return {
     // Start over (e.g. when a new visitor begins): reference voice, nothing resting
     reset() {
@@ -93,39 +124,20 @@ export function createSoundChooser({ sounds, voiceMean: referenceVoiceMean }) {
       round = 0;
     },
 
+    // The sounds choose() would draw from for this voice right now, likeliest first,
+    // without choosing: so they can be loaded while Whisper is still listening
+    // (2026-11-27). Changes nothing.
+    likely(query) {
+      return rank(query).candidates.map(({ sound }) => sound);
+    },
+
     // query: the voice's CLAP vector.
     // Returns { candidates, chosen, resting, centering }; each candidate is
     // { sound, score, raw, bonus, adjusted, probability } (score is centered if centering is on),
     // and resting is how many of the closest sounds were skipped because they just played.
     choose(query) {
+      const { centeredQuery, ranking, awake, candidates } = rank(query);
       round++;
-      const centeredQuery = centered(query, voiceMean);
-      const ranking = sounds
-        .map((sound) => {
-          const raw = similarity(query, sound.vector);
-          const score = centering ? similarity(centeredQuery, sound.centered) : raw;
-          return { sound, score, raw };
-        })
-        .sort((a, b) => b.score - a.score)
-        .slice(0, pool);
-
-      // Skip resting sounds. If everything close is resting (rare), fall back to
-      // whatever rested longest.
-      let awake = ranking.filter((entry) => roundsSince(entry.sound.id) > restRounds);
-      if (!awake.length) awake = [...ranking].sort((a, b) => roundsSince(b.sound.id) - roundsSince(a.sound.id));
-
-      const candidates = awake.slice(0, candidateCount).map((entry) => {
-        const bonus = bonusFor(entry.sound.id);
-        return { ...entry, bonus, adjusted: entry.score + bonus };
-      });
-
-      // Softmax: weight e^(adjusted / temperature), then each weight's share of the total.
-      // Subtracting the best score first keeps the numbers small; it doesn't change the shares.
-      const best = Math.max(...candidates.map((candidate) => candidate.adjusted));
-      const weights = candidates.map((candidate) => Math.exp((candidate.adjusted - best) / temperature));
-      const total = weights.reduce((sum, weight) => sum + weight, 0);
-      candidates.forEach((candidate, i) => (candidate.probability = weights[i] / total));
-      candidates.sort((a, b) => b.probability - a.probability);
 
       const chosen = draw(candidates);
       lastPlayed.set(chosen.sound.id, round);

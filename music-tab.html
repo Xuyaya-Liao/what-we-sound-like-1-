@@ -1,0 +1,166 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音乐播放 · What We Sound Like</title>
+<link rel="stylesheet" href="./style.css">
+<style>
+  html,body{height:auto;overflow:auto;background:#000;color:#e2e4e1}
+  body{padding:14px 18px;font:16px/1.4 "Schoolbell","ZCOOL XiaoWei","Microsoft YaHei",sans-serif}
+  #title{margin:0 0 8px;font-size:17px}
+  iframe{display:block;width:100%;height:150px;border:0}
+  button{background:none;border:0;color:inherit;font:inherit;cursor:pointer;margin:4px 12px 0 0;padding:3px 0}
+  button:hover,button:focus-visible{color:#e5c77a}
+  #hint{margin:6px 0;color:#bbb}
+  #hint:empty{display:none}
+</style>
+<p id="title">Apple Music</p><div id="player"></div><p id="hint" role="status"></p>
+<button id="back" hidden>连接音频 / Connect</button><button id="end">结束 / End</button>
+<script type="module">
+import {hasMusicKit,getApplePlayer} from './src/ui/apple-player.js';
+import {requestTabAudio} from './src/audio/tab-input.js';
+const $=id=>document.getElementById(id),box=$('player'),origin=location.origin;
+const tell=(kind,data={})=>opener?.postMessage({kind,seq,...data},origin);
+let seq=0,detach=()=>{},linked=false;
+let selected;
+let rendered;
+let connecting=false;
+let awaitingReuse=false;
+let returned=false,pending=false;
+function artIsFront(){
+  try{return opener && !opener.closed && opener.document.visibilityState==="visible" && opener.document.hasFocus();}catch{return false;}
+}
+function returnToArt(force=false){
+  pending=true;
+  if(!linked||!opener||(returned&&!force))return;
+  if(artIsFront()){returned=true;pending=false;controls();return;}
+  tell("wwsl-playing");
+  opener.focus();
+  window.dispatchEvent(new CustomEvent("wwsl-activate-art"));
+  returned=artIsFront();
+  controls();
+}
+function clear(){
+  const stop=detach;
+  detach=()=>{};
+  box.replaceChildren();
+  return Promise.resolve(stop()).catch(console.warn);
+}
+function controls(){
+  const button=$('back');
+  button.hidden=!selected || awaitingReuse || (linked && !pending);
+  button.disabled=connecting;
+  button.textContent=linked?'返回作品 / Return':'连接音频 / Connect audio';
+}
+async function load(item){
+  returned=pending=linked=false;
+  seq=item.seq;
+  selected=item;
+  rendered=undefined;
+  awaitingReuse=!!item.linked;
+  $('title').textContent=item.title;
+  $('hint').textContent=awaitingReuse?'正在接入作品…':'先连接音频，再播放歌曲。';
+  controls();
+  await clear();
+  if (selected !== item) return;
+  tell('wwsl-loaded',{reuse:!!item.linked});
+}
+async function renderSong(item){
+  const token=item.seq;
+  const ended=()=>{if(seq===token){tell('wwsl-end');clear();$('title').textContent='等待下一首';}};
+  if(item.demo){
+    const a=document.createElement('audio');a.controls=true;a.src='./test-audio/music-probe.wav';box.append(a);
+    a.onplaying=returnToArt;a.onended=ended;detach=()=>{a.onended=null;a.pause();};a.play().catch(()=>{});return;
+  }
+  let u;try{u=new URL(item.url);if(u.origin!=='https://music.apple.com')throw Error();}catch{return;}
+  const embed=()=>{u.hostname='embed.music.apple.com';const f=document.createElement('iframe');f.allow='autoplay; encrypted-media; storage-access';f.title='Apple Music';f.src=u.href;box.replaceChildren(f);};
+  if(!hasMusicKit){embed();return;}
+  try{
+    const kit=await getApplePlayer();if(seq!==token)return;
+    async function play(){if(!kit.isAuthorized)await kit.authorize();if(seq!==token)return;
+      await kit.setQueue({song:item.id});if(seq!==token)return;
+      const event=MusicKit.Events.playbackStateDidChange;
+      const changed=()=>{if([MusicKit.PlaybackStates.ended,MusicKit.PlaybackStates.completed].includes(kit.playbackState))ended();};
+      kit.addEventListener(event,changed);detach=()=>{kit.removeEventListener(event,changed);return kit.stop();};
+      await kit.play();if(seq===token)returnToArt();}
+    const b=document.createElement('button');b.textContent='播放 / Play';box.append(b);let initialized=false;
+    const start=async()=>{try{if(initialized){if(kit.isPlaying)await kit.pause();else await kit.play();if(seq===token)returnToArt();}else{await play();initialized=true;}}catch{if(seq===token)$('hint').textContent='请点播放，或确认 Apple Music 账户授权。';}};
+    b.onclick=start;if(kit.isAuthorized)await start();
+  }catch{if(seq===token)embed();}
+}
+$('back').onclick=async()=>{
+  if(!opener || !selected || connecting)return;
+  if(linked){
+    returnToArt(true);
+    return;
+  }
+
+  const serial=seq;
+  let stream;
+  connecting=true;
+  controls();
+  $('hint').textContent='请选择当前音乐标签页并共享音频。';
+  try{
+    let handle;
+    if (navigator.mediaDevices.setCaptureHandleConfig) {
+      handle = crypto.randomUUID();
+      navigator.mediaDevices.setCaptureHandleConfig({ handle, permittedOrigins:[location.origin] });
+    }
+    stream=await requestTabAudio(navigator.mediaDevices, true, handle, true);
+    await opener.wwslAcceptPlayerStream(window,stream,serial);
+  } catch(error) {
+    stream?.getTracks().forEach(track=>track.stop());
+    if (serial === seq) $('hint').textContent=error.message;
+  } finally {
+    connecting=false;
+    controls();
+  }
+};
+$('end').onclick=()=>{
+  if (!selected) return;
+  tell('wwsl-end');
+  selected=undefined;
+  controls();
+  void clear();
+  opener?.focus();
+};
+window.addEventListener('message',event=>{
+  if(event.origin!==origin || event.source!==opener || event.data?.kind!=='wwsl-command')return;
+  const message=event.data;
+  if(message.action==='load'){
+    if(message.item.seq!==seq || !selected) void load(message.item);
+  } else if(message.action==='stop'){
+    returned=pending=linked=awaitingReuse=false;
+    seq=message.seq;
+    selected=rendered=undefined;
+    controls();
+    void clear();
+    $('title').textContent='Apple Music';
+    $('hint').textContent='';
+  } else if(message.seq===seq && selected) {
+    if(message.action==='input-ready' && rendered!==selected){
+      linked=true;
+      awaitingReuse=false;
+      rendered=selected;
+      $('hint').textContent='';
+      controls();
+      void renderSong(selected);
+    } else if(message.action==='input-failed') {
+      linked=false;
+      awaitingReuse=false;
+      $('hint').textContent=message.message || '请重新连接音频。';
+      controls();
+    } else if(message.action==='focus-art') {
+      returnToArt();
+    }
+  }
+});
+const q=new URLSearchParams(location.search);
+// Direct player previews stay available when this page has no artwork opener.
+if (!opener && (q.has('demo') || q.has('track'))) {
+  const preview={demo:q.has('demo'),url:q.get('track'),title:q.has('demo')?'测试音源':'Apple Music',seq:1};
+  selected=rendered=preview;
+  seq=1;
+  $('title').textContent=preview.title;
+  void renderSong(preview);
+}
+window.addEventListener('pagehide',()=>tell('wwsl-closed'));
+tell('wwsl-ready');
+</script></html>

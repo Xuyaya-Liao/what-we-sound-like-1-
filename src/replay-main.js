@@ -19,14 +19,17 @@ const statusLine = document.getElementById("status");
 document.getElementById("loading").hidden = true;
 document.querySelector(".choose-recording").hidden = true;
 
+const isAssociationDemo = url === "demos/semantic-association.json";
 const { publish } = setupScreens();
 
 try {
   const events = await loadReplay(url);
-  const seconds = Math.round((events.at(-1)?.t ?? 0) / 1000);
-  const rounds = events.filter((event) => event.type === "image").length;
-  statusLine.textContent = `Replay · ${url} · ${rounds} images over ${seconds} s${params.has("loop") ? " · looping" : ""}`;
-  startButton.textContent = "Play";
+  if (isAssociationDemo) {
+    const demoLink = document.getElementById("association-demo-link");
+    demoLink.textContent = "Back to live input";
+    demoLink.href = "./index.html";
+  }
+  startButton.textContent = isAssociationDemo ? "Play demo" : "Play";
   startButton.disabled = false;
   startButton.onclick = () => {
     startScreen.hidden = true;
@@ -34,7 +37,6 @@ try {
       loop: params.has("loop"),
       onEvent: publish,
       onEnd() {
-        statusLine.textContent = "The replay has finished.";
         startScreen.hidden = false;
       },
     });
@@ -42,4 +44,5 @@ try {
 } catch (error) {
   console.error(error);
   statusLine.textContent = `Could not replay: ${error.message}`;
+  statusLine.hidden = false;
 }
