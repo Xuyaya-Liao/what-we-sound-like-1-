@@ -1,5 +1,6 @@
 import { CONFIG } from "../config.js";
 import { hasMusicKit, getApplePlayer } from "./apple-player.js";
+import { mountSongKeyboard } from "./song-keyboard.js";
 
 export function mountAppleMusic(share) {
   const host = document.createElement("aside");
@@ -44,6 +45,15 @@ export function mountAppleMusic(share) {
       padding: 10px 10px 8px 12px;
       border-top: 1px solid #4c4940;
       background: rgb(0 0 0 / 94%);
+    }
+    #panel:has(#song-keyboard:not([hidden])) {
+      width: min(416px, calc(100vw - 36px));
+      max-height: min(86dvh, 470px);
+    }
+    #search:has(#song-keyboard:not([hidden])) ul {
+      max-height: min(24dvh, 145px);
+      overflow: auto;
+      overscroll-behavior: contain;
     }
     .sheet { width: 100%; }
     .sheet-bar { display: flex; align-items: stretch; gap: 14px; }
@@ -109,11 +119,12 @@ export function mountAppleMusic(share) {
       <div class="sheet-body">
         <form id="search" role="search">
           <div class="line">
-            <input type="search" placeholder="歌名或歌手 / Song or artist" aria-label="歌名或歌手 / Song or artist" autocomplete="off" maxlength="120">
+            <input type="search" placeholder="歌名或歌手 / Song or artist" aria-label="歌名或歌手 / Song or artist" autocomplete="off" maxlength="120" aria-controls="song-keyboard" aria-expanded="false">
             <button id="submit" type="submit" aria-label="搜索 / Search">↵</button>
           </div>
           <p role="status"></p>
           <ul aria-label="歌曲 / Songs"></ul>
+          <div id="song-keyboard" aria-label="选歌键盘 / Song search keyboard" hidden></div>
         </form>
         <section id="player" aria-label="播放 / Playback" hidden>
           <div class="line"><p class="song"></p></div>
@@ -130,6 +141,7 @@ export function mountAppleMusic(share) {
   const panel = root.querySelector("#panel");
   const search = root.querySelector("#search");
   const input = search.querySelector("input");
+  const keyboard = mountSongKeyboard(root.querySelector("#song-keyboard"), input, () => search.requestSubmit());
   const results = search.querySelector("ul");
   const searchStatus = search.querySelector("[role=status]");
   const playerView = root.querySelector("#player");
@@ -159,10 +171,14 @@ export function mountAppleMusic(share) {
     open.setAttribute("aria-expanded", "true");
     panel.scrollTop = 0;
     if (view === search) input.focus();
-    else root.querySelector("#close").focus();
+    else {
+      keyboard.hide();
+      root.querySelector("#close").focus();
+    }
   }
 
   function closePanel() {
+    keyboard.hide();
     clearTimeout(searchTimer);
     request?.abort();
     request = undefined;
@@ -404,6 +420,7 @@ export function mountAppleMusic(share) {
   });
   search.addEventListener("submit", event => {
     event.preventDefault();
+    keyboard.commit();
     void searchCatalog();
   });
   input.addEventListener("input", queueSearch);

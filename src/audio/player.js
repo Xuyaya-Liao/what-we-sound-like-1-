@@ -14,7 +14,7 @@
 // stop() (the dark screen, a recording ending) fades everything out. Nothing ever
 // switches abruptly.
 //
-//   each sound ──▶ granular texture ──▶ its own fade envelope ──▶ master ──▶ peak shaper ──▶ speakers
+//   each sound ──▶ dry + optional texture adjustment ──▶ fade ──▶ master ──▶ peak shaper ──▶ speakers
 
 import { CONFIG } from "../config.js";
 
@@ -22,6 +22,11 @@ const EDGE_SECONDS = 0.03; // a 30 ms fade at both ends of each clip, so the rep
 const STOP_SECONDS = 1.5; // how fast everything fades when playback is stopped
 const LOAD_TIMEOUT_MS = 3000;
 const KEEP_DECODED = 40; // decoded clips kept in memory (~1 MB each), the most recently used
+const SIGNAL_FLOOR = 0.00016; // about -76 dBFS
+const START_TIMEOUT_MS = 1500;
+const MONITOR_INTERVAL_MS = 250;
+const RECOVERY_AFTER_MS = 1500;
+const RECOVERY_FADE_SECONDS = 0.2;
 
 // Equal-power fade shapes: two overlapping sounds keep a steady overall loudness
 // (a straight-line fade would dip in the middle).
@@ -53,15 +58,89 @@ export async function createPlayer(context) {
   let generation = 0;
   const master = context.createGain();
   master.gain.value = CONFIG.playback.volume;
-  const peakShaper = context.createWaveShaper();
-  peakShaper.curve = PEAK_CURVE;
-  master.connect(peakShaper).connect(context.destination);
+  const readings = new Float32Array(2048);
+  let output = connectOutput();
+  let active;
+  let monitor;
+  let silentSince;
 
   // file → decoded sound, so a clip heard again isn't downloaded and decoded again.
   // A decoded 5-second clip takes about 1 MB of memory; keeping all 181 would grow to
   // ~180 MB over a long session, so only the most recently used ones are kept (step 8).
   const buffers = new Map();
   const playing = new Set(); // { source, texture, gain } of every sound still sounding
+
+  function makeAnalyser() {
+    const analyser = context.createAnalyser();
+    analyser.fftSize = readings.length;
+    analyser.smoothingTimeConstant = 0.7;
+    return analyser;
+  }
+
+  function connectOutput() {
+    const shaper = context.createWaveShaper();
+    shaper.curve = PEAK_CURVE;
+    // This meter measures only the nature bus, not the original music.
+    const meter = makeAnalyser();
+    master.connect(shaper).connect(meter).connect(context.destination);
+    return { shaper, meter };
+  }
+
+  function rebuildOutput() {
+    const previous = output;
+    master.disconnect();
+    output = connectOutput();
+    previous.shaper.disconnect();
+    previous.meter.disconnect();
+  }
+
+  function hasSignal(analyser) {
+    analyser.getFloatTimeDomainData(readings);
+    return readings.some(sample => Number.isFinite(sample) && Math.abs(sample) >= SIGNAL_FLOOR);
+  }
+
+  async function waitForSignal(sound, isCurrent) {
+    const deadline = performance.now() + START_TIMEOUT_MS;
+    while (isCurrent()) {
+      if (context.state === "running" && hasSignal(sound.analyser)) return true;
+      if (performance.now() >= deadline) break;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    return false;
+  }
+
+  function checkOutput() {
+    if (!active || context.state !== "running") {
+      silentSince = undefined;
+      return;
+    }
+    // The tail of an older clip can keep the bus active even if the current clip stopped.
+    const clipHasSignal = hasSignal(active.analyser);
+    if (clipHasSignal && hasSignal(output.meter)) {
+      silentSince = undefined;
+      return;
+    }
+    const now = performance.now();
+    silentSince ??= now;
+    if (now - silentSince < RECOVERY_AFTER_MS) return;
+    silentSince = now;
+
+    try {
+      if (clipHasSignal) {
+        rebuildOutput();
+        console.warn("Nature audio output was silent; reconnected its output.");
+      } else {
+        const previous = active;
+        const { buffer } = previous.source;
+        const offset = (previous.offset + Math.max(0, context.currentTime - previous.start)) % buffer.duration;
+        active = startVoice(buffer, RECOVERY_FADE_SECONDS, previous.analyser, offset, false);
+        if (playing.has(previous)) fadeAway(previous, active.start, RECOVERY_FADE_SECONDS);
+        console.warn("Nature audio was silent; restarted the last matched clip.");
+      }
+    } catch (error) {
+      console.warn("Nature audio recovery failed; will retry if it is still silent.", error);
+    }
+  }
 
   function load(file) {
     let decoding = buffers.get(file);
@@ -138,55 +217,68 @@ export async function createPlayer(context) {
         if (ticket !== generation || !isCurrent()) return;
         throw error;
       }
-      if (ticket !== generation || !isCurrent()) return;
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.loop = true; // the clip repeats until the next sound replaces it
-      const gain = context.createGain();
-      gain.gain.value = 0; // silent until the fade-in begins
-      const sound = { source, gain, texture: undefined };
-      connectTexture(sound);
-      gain.connect(master);
-      // A tap after the envelope: what this sound looks like, as it is heard. It
-      // leads nowhere (the browser still runs an analyser with nothing after it).
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.7;
-      gain.connect(analyser);
+      const current = () => ticket === generation && isCurrent();
+      if (!current()) return;
+      const sound = startVoice(buffer, fadeSeconds);
+      const confirmed = await waitForSignal(sound, current);
+      if (!confirmed || !current()) {
+        if (playing.has(sound)) fadeAway(sound, context.currentTime, RECOVERY_FADE_SECONDS);
+        if (current()) throw new Error("Sound started but produced no audio");
+        return;
+      }
 
-      // Fade in; no end is scheduled: it repeats until the next sound or stop().
-      // The sounds already playing fade out from the same moment: a crossfade.
-      const start = context.currentTime + 0.05;
-      for (const other of playing) fadeAway(other, start, CONFIG.playback.fadeOutSeconds);
-      gain.gain.setValueCurveAtTime(FADE_IN, start, fadeSeconds);
-      source.start(start);
-
-      playing.add(sound);
-      source.onended = () => {
-        source.disconnect();
-        sound.texture?.disconnect();
-        gain.disconnect();
-        playing.delete(sound);
-      };
-      return analyser;
+      // Keep the previous clip until there is evidence its replacement is audible.
+      active = sound;
+      silentSince = undefined;
+      monitor ??= setInterval(checkOutput, MONITOR_INTERVAL_MS);
+      for (const other of playing) {
+        if (other !== sound) fadeAway(other, context.currentTime, CONFIG.playback.fadeOutSeconds);
+      }
+      return sound.analyser;
     },
 
     // Fades out everything that is playing (the dark screen, a recording ending).
     stop() {
       generation++;
+      active = undefined;
+      silentSince = undefined;
+      clearInterval(monitor);
+      monitor = undefined;
       const now = context.currentTime;
       for (const sound of playing) fadeAway(sound, now, STOP_SECONDS);
     },
   };
 
+  function startVoice(buffer, fadeSeconds, analyser = makeAnalyser(), offset = 0, textured = true) {
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    const gain = context.createGain();
+    const start = context.currentTime + 0.05;
+    const sound = { source, gain, analyser, start, offset, texture: undefined };
+    gain.gain.value = 0;
+    // The dry path remains audible even if the optional texture produces no samples.
+    source.connect(gain);
+    if (textured) connectTexture(sound);
+    gain.connect(master);
+    gain.connect(analyser);
+    gain.gain.setValueCurveAtTime(FADE_IN, start, fadeSeconds);
+    source.start(start, offset);
+    playing.add(sound);
+    source.onended = () => {
+      source.disconnect();
+      sound.texture?.disconnect();
+      gain.disconnect();
+      playing.delete(sound);
+    };
+    return sound;
+  }
+
   function connectTexture(sound) {
     const { source, gain } = sound;
-    if (!textureReady) {
-      source.connect(gain);
-      return;
-    }
+    if (!textureReady) return;
     try {
-      const texture = new AudioWorkletNode(context, "nature-texture", {
+      const texture = new AudioWorkletNode(context, "nature-texture-adjustment", {
         channelCount: 2,
         channelCountMode: "explicit",
         outputChannelCount: [2],
@@ -199,12 +291,9 @@ export async function createPlayer(context) {
         source.disconnect(texture);
         texture.disconnect();
         sound.texture = undefined;
-        source.connect(gain);
         console.warn("Nature texture stopped; continuing without the effect.", event);
       };
     } catch (error) {
-      source.disconnect();
-      source.connect(gain);
       console.warn("Nature texture could not start; playing without the effect.", error);
     }
   }

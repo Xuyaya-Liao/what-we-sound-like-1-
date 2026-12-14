@@ -435,9 +435,9 @@ replied with nothing ("LLM failed: answered “”"). Picking a label doesn't ne
 
 Every question costs tokens, so:
 
-- **It is off by default** (`llm.mode: "off"`). To test it, add `?llm=on` to the address:
-  <http://localhost:5510/?llm=on>. It can be combined with a test recording:
-  `?llm=on&input=test-audio/zh-storm-water.wav`.
+- **It is enabled by default** (`llm.mode: "on"`). Add `?llm=off` to use only the
+  local model for that visit. `?llm=on` explicitly selects OpenRouter, which requires
+  a key saved for the current site address.
 - **The API key is never in the code.** With the LLM on, the debug panel shows a box: paste
   the key there and press Enter. It is kept in this browser only (`localStorage`); "Forget
   key" removes it. A key in the code could be read by every visitor. For the public site,

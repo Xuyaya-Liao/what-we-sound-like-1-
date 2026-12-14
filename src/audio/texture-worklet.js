@@ -1,5 +1,5 @@
-// Short, windowed grains and local saturation, blended with the original sound.
-// At mismatch 0 the output is exactly the input. No processing enters the mic path.
+// Short, windowed grains and local saturation. Output only the difference from
+// the dry sound, which the player mixes in on its own route.
 class NatureTexture extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
@@ -50,7 +50,7 @@ class NatureTexture extends AudioWorkletProcessor {
         // Two Hann windows overlap: each grain resets while its own weight is zero.
         const grain = ring[readA] * weight + ring[readB] * (1 - weight);
         const saturated = Math.tanh(grain * drive) / drive;
-        output[channel][i] = dry * (1 - mix) + saturated * mix;
+        output[channel][i] = (saturated - dry) * mix;
       }
       this.write = (this.write + 1) % length;
       this.samplesSeen++;
@@ -59,4 +59,4 @@ class NatureTexture extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor("nature-texture", NatureTexture);
+registerProcessor("nature-texture-adjustment", NatureTexture);

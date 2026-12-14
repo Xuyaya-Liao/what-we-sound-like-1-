@@ -465,7 +465,8 @@ async function begin(recording, deviceId, music = false, sharedStream) {
     returnDevice = capture?.microphone?.deviceId;
   }
   musicInput = music;
-  player?.stop();
+  // Keep the current nature sound while a new song starts and is first analysed.
+  if (!music || !keepScene) player?.stop();
   if (!keepScene) applePicker.show(false);
   capture?.stop(); capture=undefined; // stop whatever input was running before
   // Record everything the screens are shown from the first Begin on, for the debug
@@ -480,6 +481,7 @@ async function begin(recording, deviceId, music = false, sharedStream) {
     publish("words", wordRing.state());
   } else {
     wordRing.reset();
+    live.image = undefined;
     publish("reset");
     speechIdle = false;
   }
@@ -760,8 +762,9 @@ async function wordsOfRound(round, segment, epoch, revision) {
   }
   deferredLastRound = false;
   const boundary = segment.endSample + Math.ceil(segment.sampleRate * 0.05);
-  const windowStart = segment.endSample - (segment.soundWindow ?? segment.samples).length;
-  const words = roundWords.filter(word => word.endSample > Math.max(idleSample, windowStart) && word.endSample <= boundary);
+  // A late result can belong to an earlier audio window. Keep unconsumed words
+  // from this active session and give them to the first round that can use them.
+  const words = roundWords.filter(word => word.endSample > idleSample && word.endSample <= boundary);
   roundWords = roundWords.filter(word => word.endSample > boundary);
   const language = words.at(-1)?.language ?? "";
   const text = joinWords(words.map((word) => word.text));
@@ -816,7 +819,7 @@ function usableDraft(words) {
 }
 
 function needsWakePicture() {
-  return !musicInput && idleSample > 0 && !speechIdle && !live.image;
+  return !musicInput && !speechIdle && !live.image;
 }
 
 function queueSpeechMeaning(draft, language, { provisional = false } = {}) {
@@ -959,18 +962,20 @@ async function playSound({ vector, ms }, round, cutAt, isCurrent, fadeSeconds) {
   try {
     const choice = soundChooser.choose(vector);
     const { otherMatches, ...selection } = choice;
-    const backup = selection.candidates.find(candidate => candidate !== selection.chosen);
+    const candidates = [selection.chosen, ...selection.candidates.filter(candidate => candidate.sound.id !== selection.chosen.sound.id)];
     let analyser;
-    try {
-      analyser = await player.play(selection.chosen.sound.file, { isCurrent, fadeSeconds });
-    } catch (error) {
-      if (!isCurrent()) return;
-      if (!backup) throw error;
-      round.note("Selected sound could not load; trying the next match: " + error.message);
-      selection.chosen = choice.chosen = backup;
-      analyser = await player.play(backup.sound.file, { isCurrent, fadeSeconds });
+    for (const candidate of candidates) {
+      try {
+        analyser = await player.play(candidate.sound.file, { isCurrent, fadeSeconds });
+        if (!analyser || !isCurrent()) return;
+        selection.chosen = choice.chosen = candidate;
+        break;
+      } catch (error) {
+        if (!isCurrent()) return;
+        round.note(`Could not play ${candidate.sound.title}: ${error.message}`);
+      }
     }
-    if (!analyser || !isCurrent()) return;
+    if (!analyser) return round.note("No new match produced audio; keeping playback running if available.");
     round.sound({ ...selection, ms });
     live.soundCategory = choice.chosen.sound.category; // for the visuals' mismatch (step 10)
     live.soundId = choice.chosen.sound.id;

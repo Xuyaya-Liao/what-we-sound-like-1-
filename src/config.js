@@ -114,13 +114,12 @@ export const CONFIG = {
   },
 
   // The LLM that chooses the label from what was said (step 6, see src/semantic/llm-label.js).
-  // Every question costs tokens (money on the OpenRouter account), so it is off by default:
+  // OpenRouter requests use the credits associated with the key saved in the browser.
   //   "off": only the local text model chooses. No tokens, no key needed.
   //   "on":  the LLM chooses; the local answer shows first and stays if the LLM fails.
-  // While developing, leave this "off" and add ?llm=on to the address bar to test the LLM
-  // for one visit (?llm=off does the opposite).
+  // Use ?llm=off in the address bar to use only the local model for that visit.
   llm: {
-    mode: "off",
+    mode: "on",
     // The model's name on OpenRouter. About 700 tokens per question; at $0.10 per million
     // prompt tokens and $0.50 per million answer tokens (2026-11-12), 1000 questions ≈ $0.07.
     model: "anthropic/claude-haiku-5.5",
