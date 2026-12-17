@@ -22,7 +22,7 @@
 //   words       the whole ring of words: { labels, language, slots: [{ text, scores }
 //               or null], added: [slots just filled] } (src/semantic/words.js)
 //   image       an image was chosen: its file, label, mismatch, and the round's candidates
-//   association { imageRound, term }: the LLM word for the selected image link
+//   association { imageRound, term }: the locally ranked word for the selected image link
 //   dark        no words for a while: sounds fade, both screens go back to dark
 //   reset       a new visitor (Begin)        end   the recording has finished
 // And between a screen and the engine:

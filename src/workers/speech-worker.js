@@ -6,7 +6,7 @@
 //   Text model (multilingual MiniLM): a sentence in any language → 384 numbers.
 //            Sentences that mean similar things get similar numbers, whatever the
 //            language. Comparing the transcript with each label's English description
-//            finds the closest label. This is the fallback for the LLM (step 6).
+//            finds the closest label.
 //
 // Messages it understands:
 //   { type: "load" }             → loads the requested worker model → { whisper }

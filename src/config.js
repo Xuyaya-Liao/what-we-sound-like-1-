@@ -113,25 +113,6 @@ export const CONFIG = {
     },
   },
 
-  // The LLM that chooses the label from what was said (step 6, see src/semantic/llm-label.js).
-  // OpenRouter requests use the credits associated with the key saved in the browser.
-  //   "off": only the local text model chooses. No tokens, no key needed.
-  //   "on":  the LLM chooses; the local answer shows first and stays if the LLM fails.
-  // Use ?llm=off in the address bar to use only the local model for that visit.
-  llm: {
-    mode: "on",
-    // The model's name on OpenRouter. About 700 tokens per question; at $0.10 per million
-    // prompt tokens and $0.50 per million answer tokens (2026-11-12), 1000 questions ≈ $0.07.
-    model: "anthropic/claude-haiku-5.5",
-    url: "https://openrouter.ai/api/v1/chat/completions",
-    maxTokens: 10, // the answer is one label id, a few tokens
-    // How long the LLM "thinks" before answering. OpenRouter's default for this model is
-    // "medium": it thinks first, and the thinking used up the 10 tokens before the
-    // answer, so the reply came back empty. Choosing a label doesn't need it: "none".
-    reasoning: "none",
-    timeoutSeconds: 4, // no answer by then: keep the local label
-  },
-
   // The images (step 7, see src/image/image-choice.js). Each time a label is chosen,
   // the next image from that label's shuffle bag is drawn (how it appears is up to
   // the visuals, below).
@@ -250,8 +231,7 @@ export const CONFIG = {
   semanticScreen: {
     // The ring of words: each slot around the circle holds one word of what was said;
     // new words replace the oldest in turn. A word's ray is as long as its weight:
-    // how similar it is to the chosen label (the local text model, also when the LLM
-    // chose the label). The heaviest word gets a box.
+    // how similar it is to the chosen label. The heaviest word gets a box.
     wordSlots: 24,
     // Only words Whisper heard in these languages go onto the ring (Whisper's own
     // language codes). In noise, Whisper often "hears" Korean, Japanese, Arabic… that

@@ -6,8 +6,7 @@
 //     like a hand sweeping round a clock face. Each word is written ALONG its ray,
 //     reading outwards from the circle (on the left half it is turned round, so it
 //     is never upside down). A word's ray is as long as its weight: how similar it
-//     is to the label chosen this round (the local text model, which also runs when
-//     the LLM chose the label). The heaviest word is gold and gets a HUD box.
+//     is to the label chosen this round. The heaviest word is gold and gets a HUD box.
 //   · Around it, image LABELS as HUD boxes: the chosen one, plus several others
 //     (half the next best of the local ranking, half at random). Size = the label's
 //     softmax share of the local ranking. Boxes are placed so they don't overlap
@@ -17,10 +16,6 @@
 //     end. The chosen label links to the boxed word, in gold. Every other box and
 //     line is white → red by how badly that label fits the sound playing now (the
 //     same match table as mismatch).
-//
-// Honest note, also in the design doc: when the LLM is on, the label is the LLM's
-// choice, but the weights are the local model's, so they show which word is closest
-// to that label, not why the LLM chose it.
 //
 // A plain 2D canvas over the WebGL image (crisp small text is painful in a shader).
 // The ring sits on a soft dark disc, so it stays readable over any photo.

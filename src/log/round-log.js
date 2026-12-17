@@ -90,13 +90,6 @@ export function createRoundLog() {
           row.localTop3 = ranking.slice(0, 3).map((entry) => `${entry.id} ${round3(entry.score)}`).join(" | ");
           handle.label(result);
         },
-        llm(answer) {
-          row.llmLabel = answer.id;
-          row.llmFrom = answer.from; // "LLM", "remembered" or "repeated"
-          row.llmMs = answer.ms;
-          if (answer.tokens) row.llmTokens = answer.tokens.prompt + answer.tokens.answer;
-          handle.llm(answer);
-        },
         image(choice) {
           row.label = choice.image.label; // the label that was finally used
           row.image = choice.image.id;

@@ -3,7 +3,7 @@
 The same spoken words, understood by a machine in two ways:
 
 - **How we say it**: CLAP listens to the sound itself, finds the most similar nature recording, and plays it.
-- **What we say**: Whisper turns the speech into text, an LLM picks one label from a label list, and an image with that label is shown.
+- **What we say** — Whisper transcribes speech and a local text model selects an image category. No API key is required.
 
 The site processes one round every 5 seconds and updates in real time.
 
@@ -95,8 +95,7 @@ replacing the old embedding HUD (code: `src/views/semantic/word-overlay.js`, set
   most, up to `wordBoxMax`; each round a random `wordBoxSkip` share of the words get none,
   and the rest each a different faintness, so the boxes change from round to round. The
   words' letters are drawn 15% wider and 15% flatter than the font.
-  With the LLM on, the label is the LLM's but the weights are still the local model's: they
-  show which word is closest to that label, not why the LLM chose it.
+  The local model scores each word against the chosen label.
 - **Label boxes** around the ring: the chosen one, plus 9 others (5 from the top of the
   local ranking, 4 at random), spread evenly round the screen without overlapping; the
   chosen one sits straight out from its word. Each links to the word on the ring most
@@ -293,8 +292,7 @@ two preset examples over project photos. No microphone, model download or API ke
 is needed. This is a silent visual demo. Starting with **Begin** also shows
 association words after a spoken round has recognised words and selected an image.
 The local text model ranks short terms for that image category against the sentence
-and highlighted word. An optional OpenRouter answer, enabled with `?llm=on` and a key,
-can supply a word outside that list.
+and highlighted word.
 
 ### Replay: tuning the screens without speaking
 
@@ -378,8 +376,7 @@ Each round block also shows the meaning path:
 
 ```
 “我喜欢蓝色” · zh · heard 10 s · Whisper 931 ms   ← what Whisper heard, its language, seconds listened to, time
-→ pollinators 0.29 · autumn 0.21 · lightning 0.20  (local, 6 ms)   ← closest labels, best first
-⇒ still_water  (LLM, 640 ms · 712 + 4 tokens)       ← the LLM's choice, when it is on (step 6)
+→ still_water 0.29 · autumn 0.21 · lightning 0.20  (local, 6 ms)   ← closest labels, best first
 ▣ still_water · Mirror Lake.jpg  (5 of 7 left in the bag)   ← the image shown (step 7)
 ```
 
@@ -392,9 +389,7 @@ Whisper turns speech into text in the language spoken, never translated. Since 2
 listens continuously, sentence by sentence (see "Whisper listens continuously", above); each
 round's label is chosen from the words of the last 10 s (`speech.listenSeconds`).
 A multilingual text model (`paraphrase-multilingual-MiniLM`) then compares that text with
-each label's English name and description and picks the closest. This local answer is the
-fallback: in step 6 an LLM makes the choice, which can follow associations ("I like the
-colour blue" → water or sky) that the text model can't.
+each label's English name and description and picks the closest.
 
 - **Language detection.** transformers.js 4.3.2 cannot detect the language: without one it
   assumes English, and Whisper then translates. `src/workers/speech-worker.js` works around
@@ -413,50 +408,13 @@ colour blue" → water or sky) that the text model can't.
 - **Hallucinations.** In noise or silence Whisper sometimes "hears" stock phrases ("you",
   "Thank you for watching"…). These are dropped (`speechIgnore` in `src/config.js`).
 
-### The LLM (step 6), and how not to waste tokens
+### Local associations (step 6)
 
-With the LLM on, each transcript is also sent to an LLM through OpenRouter
-(`anthropic/claude-haiku-5.5`, set under `llm` in `src/config.js`). It gets the label table
-(id and description of every label in `config/labels.json`) and the transcript as heard, and
-answers with one label id. Its answer replaces the local one (`⇒` in the debug panel); if it
-fails, is too slow (4 s) or answers something that isn't a label, the local one stays.
-The prompt is in `src/semantic/llm-label.js`.
-
-With the LLM enabled and a key set, an additional short request links the final image category
-to the boxed word in context. The image appears first; the returned association is shown at
-the bend in the gold link. The word is an interpretation of the pairing. Replays include it
-when it was shown. When the LLM is off or its reply is unavailable, the local text model
-ranks the image category's preset words instead. If no word can be connected, the direct
-gold link remains usable.
-
-Thinking is switched off (`reasoning: "none"` in `src/config.js`). By default this model
-thinks before answering; with only 10 answer tokens it used them all on thinking and
-replied with nothing ("LLM failed: answered “”"). Picking a label doesn't need thinking.
-
-Every question costs tokens, so:
-
-- **It is enabled by default** (`llm.mode: "on"`). Add `?llm=off` to use only the
-  local model for that visit. `?llm=on` explicitly selects OpenRouter, which requires
-  a key saved for the current site address.
-- **The API key is never in the code.** With the LLM on, the debug panel shows a box: paste
-  the key there and press Enter. It is kept in this browser only (`localStorage`); "Forget
-  key" removes it. A key in the code could be read by every visitor. For the public site,
-  step 12 adds a small relay server that holds the key instead.
-- **Answers are remembered.** The same sentence is never asked twice, even after a reload,
-  so replaying a test recording costs nothing the second time. A sentence that is part of the
-  last one asked (the 10-second window hears things twice) reuses that answer.
-- **Quiet, unclear and ignored rounds are never sent.**
-- **The panel counts what was used**: questions, tokens and dollars during this visit.
-
-Cost: one question is about 700 tokens, nearly all of it the label table. At the prices on
-2026-11-12 ($0.10 per million prompt tokens, $0.50 per million answer tokens) that is about
-$0.00007, so 1000 questions cost about $0.07, and an hour of non-stop talking (720 rounds)
-about $0.05. Use a separate key for development with a small credit limit (set on the
-OpenRouter website), so testing can never use up the exhibition's budget.
+The browser ranks association words locally. OpenRouter is disabled. URL parameters cannot enable it, and the page never reads previously saved API keys.
 
 ### The images (step 7)
 
-Once a round's label is settled (the LLM's when it is on, otherwise the local one), that
+Once the local model selects a label, that
 label's next image dissolves in over the last one (see "The visuals" below for how).
 So the image changes once per round with speech, and stays during silence.
 
@@ -480,16 +438,13 @@ The debug panel shows how the piece is keeping up, in a summary line under "♪ 
 ```
 
 Times count from the moment a 5-second segment is cut: **sound** until the nature sound
-starts, **image** until the image starts fading in (with the LLM on, this includes its
-answer). Each round's head line shows its own times too. A path that takes longer than a
+starts, **image** until the image starts fading in. A path that takes longer than a
 round makes the next round **skip** that path, rather than queueing rounds up and falling
 further and further behind; "skipped" counts these. "page memory" (Chrome and Edge only)
 counts the page, not the models' workers.
 
 What keeps a long session steady:
 
-- **Waiting for the LLM doesn't hold up Whisper.** Whisper is free for the next round as soon
-  as it has written the text; the LLM's answer (up to 4 s) arrives on its own.
 - **An older sentence never replaces a newer image.** If a later round's label is settled
   first, the earlier one's answer is noted ("a newer sentence was understood first") and dropped.
 - **Decoded nature sounds are capped** at the 40 most recently used (about 1 MB each), so
@@ -509,7 +464,7 @@ nature sounds up as "voice", the piece keeps answering itself.
 
 Every round, and every typed sentence, is written down as one row: the time, the input,
 the tag, loudness, the sound chosen with its score and the top 3, the transcript and its
-language, the local labels and the LLM's choice, the image, and how long each part took.
+language, the local ranking, the image, and how long each part took.
 The row under the summary line in the debug panel controls it:
 
 ```
@@ -518,7 +473,7 @@ Log: 42 rows  JSON  CSV  Clear  · tag “whispering”
 ```
 
 - **JSON** downloads everything, plus the settings it was recorded under (which Whisper,
-  LLM on or off, the sound-choice settings…), so results from different days can be compared.
+  the sound-choice settings…), so results from different days can be compared.
 - **CSV** downloads one row per round, for Excel or Google Sheets. Chinese text shows correctly
   in Excel.
 - **Clear** empties the log. **The log is kept in memory only: reloading the page empties
@@ -597,8 +552,7 @@ a visible trace of what the machine is actually comparing each round, in the sty
 computer-vision debug overlay — tracking boxes, a crossing network of thin lines, real
 numbers — not decoration: the same data the debug panel already prints, drawn onto the
 picture. Each round, it shows the top sound categories CLAP ranked and the top labels the
-text model ranked (the chosen pair always included, even if the LLM picked a label outside
-the local ranking's top few), **scattered across the frame at varied sizes and positions**
+text model ranked, **scattered across the frame at varied sizes and positions**
 (sound candidates lean left, labels lean right, but loosely — enough that the two sides tangle
 together), **each box's size following its real weight** (for sound, the actual probability
 it was drawn with; for labels, a softmax over their scores, since the pipeline itself has no
@@ -673,7 +627,7 @@ what-we-sound-like/
 │  │  ├─ transcript.js      Tidies Whisper's text, drops phrases it hears in noise
 │  │  ├─ speech-stream.js   Whisper listening continuously: words settle as they are said
 │  │  ├─ words.js           Splits a transcript into words, skips repeats, keeps the ring of words
-│  │  └─ llm-label.js       Asks the LLM for a label: prompt, key, remembered answers
+│  │  └─ association-words.js    Local association word candidates
 │  ├─ image/
 │  │  └─ image-choice.js    Picks a label's next image: shuffle bag, recent ones avoided
 │  ├─ log/
@@ -703,7 +657,7 @@ what-we-sound-like/
 │  └─ ui/
 │     └─ debug-panel.js The panel in the corner (press D)
 ├─ config/
-│  ├─ labels.json           The label table (hand-edited): what the LLM may choose from
+│  ├─ labels.json           The hand-edited category table used by the text model
 │  ├─ sound-categories.json The sound library's categories, described for the mismatch table
 │  └─ excluded.json         Images or sounds to leave out, with the reason (hand-edited)
 ├─ tools/              Offline tools (run on your computer with Node)
@@ -723,7 +677,6 @@ what-we-sound-like/
 │  ├─ manifest.json     The asset list the site reads (generated)
 │  ├─ sound-vectors.json One CLAP vector per library sound (generated)
 │  └─ vector-ring.json   The ring's dimension order and scale (generated by build:ring)
-├─ server/             LLM relay that hides the API key (added in step 12)
 └─ package.json        npm dependencies and commands of the offline tools; the site itself needs no npm
 ```
 
@@ -844,7 +797,7 @@ more representative: add WAV files there and run `npm run build:vectors`.
 - [x] Step 3 · Input (microphone, one chunk every 5 s)
 - [x] Step 4 · Sound path
 - [x] Step 5 · Meaning path (local)
-- [x] Step 6 · Meaning path (LLM) (the relay that hides the key moves to step 12)
+- [x] Step 6 · Local associations
 - [x] Step 7 · Image selection
 - [ ] Step 8 · Timing and stability (built and run for 10 minutes; the speaker test is left)
 - [x] Step 9 · Experiment logging

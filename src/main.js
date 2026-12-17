@@ -4,7 +4,7 @@
 //   step 3: input — microphone or recording, cut into 5-second segments
 //   step 4: sound path — CLAP → closest nature sound → overlapping, fading layers
 //   step 5: meaning path (local) — Whisper → text → closest label (text embedding)
-//   step 6: meaning path (LLM) — the LLM chooses the label; the local one is the fallback
+//   step 6: the local text model chooses a label
 //   step 7: images — the label's next image (shuffle bag) is chosen
 //   step 8: timing and stability — how long each round takes, nothing piles up
 //   step 9: experiment log — every round's results, downloadable as JSON or CSV
@@ -29,7 +29,6 @@ import { createSoundChooser, loadSoundVectors } from "./sound/sound-choice.js";
 import { cleanTranscript } from "./semantic/transcript.js";
 import { closestWordSlot, normalizeWord, splitWords, createWordRing, joinWords } from "./semantic/words.js";
 import { createSpeechStream } from "./semantic/speech-stream.js";
-import { apiKey, createLlmLabeller, llmSwitchedOn } from "./semantic/llm-label.js";
 import { associationCandidates } from "./semantic/association-words.js";
 import { createImageChooser } from "./image/image-choice.js";
 import { createWorkerClient } from "./workers/worker-client.js";
@@ -156,7 +155,7 @@ function logFileName() {
 function settingsForLog() {
   return {
     whisper: modelState.Whisper,
-    llm: llm ? CONFIG.llm.model : "off",
+    llm: "off",
     roundSeconds: CONFIG.roundSeconds,
     listenSeconds: CONFIG.speech.listenSeconds,
     quietBelowDb: CONFIG.quietBelowDb,
@@ -201,7 +200,7 @@ let player; // plays the nature sounds
 let capture; // the running input, once started
 let silentRounds = 0; // microphone rounds in a row with no signal at all
 let soundChooser; // picks the nature sound, once the vectors are loaded
-let llm; // asks the LLM for a label (step 6); stays undefined while the LLM is off
+
 let imageChooser; // picks the image for a label (step 7)
 let soundTask; // the CLAP request currently in progress
 let speech; // Whisper listening continuously (src/semantic/speech-stream.js), from Begin on
@@ -402,10 +401,6 @@ try {
   soundChooser = createSoundChooser(await loadSoundVectors(library));
   imageChooser = createImageChooser(library.images, CONFIG.images.recent);
   libraryReady = true;
-
-  // The LLM (step 6), only when switched on (config.js, or ?llm=on in the address bar)
-  if (llmSwitchedOn()) llm = createLlmLabeller(library.labels);
-  showLlm();
 
   // The text model needs the label table to compare transcripts with, and (step 10)
   // the sound-category table, to build the mismatch lookup used by the visuals.
@@ -1056,8 +1051,6 @@ async function playSound({ vector, ms }, round, cutAt, isCurrent, fadeSeconds) {
 // understand() takes the text on to a label.
 
 // Text → a label → an image. Used for speech and for sentences typed in the debug panel.
-// First the local text model answers (fast, free). Then, if the LLM is on, it is
-// asked too and its answer replaces the local one; if it fails, the local one stays.
 // The image is chosen once the label is settled, so it changes only once per round.
 // cutAt: when the segment was cut (undefined for a typed sentence)
 // language: what Whisper heard (undefined for a typed sentence: the browser guesses)
@@ -1082,21 +1075,6 @@ async function understand(text, round, cutAt, {
     round.note("Labelling failed: " + error.message, "speech");
   }
   if (!isCurrent()) return;
-
-  if (llm && !provisional && !wakeOnly) {
-    const labeller = llm;
-    const remote = labeller.ask(text).then(answer => {
-      if (isCurrent()) round.llm(answer);
-      return answer;
-    }).catch(error => {
-      if (isCurrent()) round.note("LLM failed: " + error.message, "speech");
-    }).finally(() => {
-      if (labeller.usage.calls) debug.setLlmUsage(labeller.usage, CONFIG.llm.model);
-    });
-    // A late optional network answer must not hold a live speech round open.
-    const answer = beforeImage ? await within(remote, 450) : await remote;
-    label = answer?.id ?? label;
-  }
 
   await within(wordsAdded, 100);
   if (!isCurrent()) return;
@@ -1176,46 +1154,17 @@ async function publishAssociation({ imageRound, text, selectedWord, label, langu
   const isCurrent = () =>
     imageAssociationRound === imageRound && wordRing.state().slots[selectedWord.slot]?.text === selectedWord.text;
   let term;
-  if (llm && apiKey.get()) {
-    try {
-      term = await llm.askAssociation({ text, selectedWord: selectedWord.text, labelId: label, language });
-    } catch (error) {
-      if (isCurrent()) round.note(`LLM association unavailable: ${error.message} · using local association`, "speech");
-    } finally {
-      if (llm.usage.calls) debug.setLlmUsage(llm.usage, CONFIG.llm.model);
-    }
-  }
   if (!isCurrent()) return;
-
-  if (!term) {
-    const candidates = associationCandidates(label, text, selectedWord.text, language);
-    if (!candidates.length) return;
-    try {
-      const result = await textModel.call("association", { text, selectedWord: selectedWord.text, candidates });
-      if (candidates.includes(result.term)) term = result.term;
-    } catch (error) {
-      if (isCurrent()) round.note(`Local association ranking unavailable: ${error.message}`, "speech");
-    }
-    term ??= candidates[0];
+  const candidates = associationCandidates(label, text, selectedWord.text, language);
+  if (!candidates.length) return;
+  try {
+    const result = await textModel.call("association", { text, selectedWord: selectedWord.text, candidates });
+    if (candidates.includes(result.term)) term = result.term;
+  } catch (error) {
+    if (isCurrent()) round.note("Local association ranking unavailable: " + error.message, "speech");
   }
+  term ??= candidates[0];
   if (isCurrent()) publish("association", { imageRound, term });
-}
-
-// The LLM line and key box in the debug panel
-function showLlm() {
-  debug.setLlm({
-    on: Boolean(llm),
-    model: CONFIG.llm.model,
-    hasKey: Boolean(apiKey.get()),
-    onKey(key) {
-      apiKey.set(key);
-      showLlm();
-    },
-    onForget() {
-      apiKey.forget();
-      showLlm();
-    },
-  });
 }
 
 // A real room is never perfectly silent. Two microphone rounds in a row of pure

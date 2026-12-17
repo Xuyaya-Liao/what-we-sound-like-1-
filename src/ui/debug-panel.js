@@ -9,7 +9,7 @@
 //       ♪ sound  (step 4)
 //       “what was said” · language · seconds heard · Whisper time  (step 5)
 //       → closest labels, from the local text model  (step 5)
-//       ⇒ the LLM's choice, which replaces it, when the LLM is on  (step 6)
+
 //       ▣ the image shown for the label, and its mismatch with the sound  (steps 7, 10)
 // There is also a box for typing a sentence instead of saying it.
 
@@ -75,10 +75,7 @@ export function createDebugPanel() {
     }
   });
 
-  // The LLM (step 6): whether it is on, what it has used, and the box for the API key
-  const llmLine = make("p", "", "debug-line muted");
-  const keyRow = make("div", undefined, "debug-line");
-  keyRow.hidden = true;
+  const modelLine = make("p", "Local text model · LLM off", "debug-line muted");
 
   const meter = make("div", undefined, "meter");
   const meterFill = make("div", undefined, "meter-fill");
@@ -89,7 +86,7 @@ export function createDebugPanel() {
 
   const rounds = make("div", undefined, "rounds");
 
-  panel.append(input, microphoneRow, warning, models, llmLine, keyRow, nowPlaying, stats, logRow, typing, meter, rounds);
+  panel.append(input, microphoneRow, warning, models, modelLine, nowPlaying, stats, logRow, typing, meter, rounds);
   document.body.append(panel);
 
   // D toggles the panel
@@ -160,41 +157,6 @@ export function createDebugPanel() {
     setLevel(db) {
       meterFill.style.width = `${meterPercent(db)}%`;
       meterFill.classList.toggle("loud", db >= CONFIG.quietBelowDb);
-    },
-
-    // The LLM line and the key box.
-    // on: is the LLM switched on; model: its name; hasKey: is a key saved in this browser;
-    // onKey(key): a key was pasted; onForget(): "Forget key" was clicked
-    setLlm({ on, model, hasKey, onKey, onForget }) {
-      if (!on) {
-        llmLine.textContent = "LLM off: labels come from the local text model (add ?llm=on to the address to test the LLM)";
-        keyRow.hidden = true;
-        return;
-      }
-      llmLine.textContent = `LLM on · ${model} · no questions yet`;
-      keyRow.hidden = false;
-      if (hasKey) {
-        const forget = make("button", "Forget key");
-        forget.onclick = onForget;
-        keyRow.replaceChildren(make("span", "OpenRouter key saved in this browser ", "muted"), forget);
-      } else {
-        const box = make("input", undefined, "debug-typing");
-        box.type = "password"; // shown as dots
-        box.placeholder = "Paste your OpenRouter key, then Enter (kept in this browser only)";
-        box.addEventListener("keydown", (event) => {
-          event.stopPropagation(); // so typing "d" doesn't hide the panel
-          if (event.key === "Enter" && box.value.trim()) onKey(box.value.trim());
-        });
-        keyRow.replaceChildren(box);
-      }
-    },
-
-    // What the LLM has used during this visit
-    setLlmUsage({ calls, promptTokens, answerTokens, cost }, model) {
-      const money = cost ? ` · $${cost.toFixed(4)}` : "";
-      llmLine.textContent =
-        `LLM on · ${model} · ${calls} question${calls === 1 ? "" : "s"} · ` +
-        `${(promptTokens + answerTokens).toLocaleString("en")} tokens${money} this visit`;
     },
 
     // Turns on the typing box; onTyped(text) is called when Enter is pressed
@@ -300,17 +262,6 @@ export function createDebugPanel() {
       label({ ranking, ms, source }) {
         const top = ranking.slice(0, 3).map((entry) => `${entry.id} ${entry.score.toFixed(2)}`).join(" · ");
         line(speechPart, `→ ${top}  (${source}, ${ms} ms)`);
-      },
-
-      // The LLM's choice, which replaces the local one. from: "LLM" (asked now),
-      // "remembered" (asked before) or "repeated" (part of the last sentence asked)
-      llm({ id, ms, tokens, from }) {
-        const how = {
-          LLM: `LLM, ${ms} ms · ${tokens?.prompt} + ${tokens?.answer} tokens`,
-          remembered: "LLM, remembered from before: no tokens",
-          repeated: "LLM, same as the sentence before: no tokens",
-        }[from];
-        line(speechPart, `⇒ ${id}  (${how})`);
       },
 
       // The image shown for the label, and how many are left in its shuffle bag
