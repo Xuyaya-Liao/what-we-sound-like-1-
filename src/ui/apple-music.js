@@ -27,7 +27,7 @@ export function mountAppleMusic(share) {
     }
     button:focus-visible { outline: 1px solid #cdb477; outline-offset: 3px; }
     button:disabled { opacity: .45; cursor: wait; }
-    #controls { display: flex; gap: 18px; align-items: center; }
+    #controls { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: center; max-width: calc(100vw - 36px); }
     #controls button {
       min-height: 38px;
       color: #e2e4e1;
@@ -112,6 +112,7 @@ export function mountAppleMusic(share) {
   </style>
   <div id="controls">
     <button id="open" type="button" aria-controls="panel" aria-expanded="false"></button>
+    <button id="toggle-player" type="button" aria-controls="panel" aria-expanded="false" hidden></button>
     <button id="end" type="button" hidden>结束 / End</button>
   </div>
   <section id="panel" aria-label="选歌 / Choose music" hidden>
@@ -130,6 +131,7 @@ export function mountAppleMusic(share) {
           <div class="line"><p class="song"></p></div>
           <p role="status"></p>
           <div id="player-slot"></div>
+          <button type="button" id="reload" class="text-action" hidden>重新载入 / Reload</button>
         </section>
       </div>
       <button id="close" type="button" aria-label="关闭 / Close">×</button>
@@ -137,6 +139,8 @@ export function mountAppleMusic(share) {
   </section>`;
 
   const open = root.querySelector("#open");
+  const togglePlayer = root.querySelector("#toggle-player");
+  const reload = root.querySelector("#reload");
   const end = root.querySelector("#end");
   const panel = root.querySelector("#panel");
   const search = root.querySelector("#search");
@@ -156,11 +160,16 @@ export function mountAppleMusic(share) {
   let playbackTask = Promise.resolve();
   let stopPlayback;
   let localMusic = false;
-  let musicHeard = false;
+  let loadTimer;
 
   function updateControls() {
-    open.hidden = localMusic || Boolean(share && current && !musicHeard);
+    const viewingPlayer = !panel.hidden && !playerView.hidden;
+    open.hidden = localMusic;
     open.textContent = current ? "换歌 / Change song" : "选歌 / Music";
+    open.setAttribute("aria-expanded", String(!panel.hidden && !search.hidden));
+    togglePlayer.hidden = !current || localMusic;
+    togglePlayer.textContent = viewingPlayer ? "收起 / Hide" : "播放器 / Player";
+    togglePlayer.setAttribute("aria-expanded", String(viewingPlayer));
     end.hidden = !current && !localMusic;
   }
 
@@ -168,7 +177,7 @@ export function mountAppleMusic(share) {
     search.hidden = view !== search;
     playerView.hidden = view !== playerView;
     panel.hidden = false;
-    open.setAttribute("aria-expanded", "true");
+    updateControls();
     panel.scrollTop = 0;
     if (view === search) input.focus();
     else {
@@ -184,16 +193,19 @@ export function mountAppleMusic(share) {
     request = undefined;
     searchStatus.textContent = "";
     panel.hidden = true;
-    open.setAttribute("aria-expanded", "false");
+    updateControls();
   }
 
   function dismiss() {
-    if (!playerView.hidden && current) endSong();
-    else closePanel();
-    open.focus();
+    const returnTo = current && !playerView.hidden ? togglePlayer : open;
+    closePanel();
+    returnTo.focus();
   }
 
   function clearPlayer() {
+    clearTimeout(loadTimer);
+    reload.hidden = true;
+    reload.onclick = null;
     const stop = stopPlayback;
     stopPlayback = undefined;
     playerSlot.replaceChildren();
@@ -203,7 +215,6 @@ export function mountAppleMusic(share) {
 
   function stopSong() {
     current = undefined;
-    musicHeard = false;
     clearPlayer();
     if (!playerView.hidden) closePanel();
     updateControls();
@@ -230,9 +241,27 @@ export function mountAppleMusic(share) {
     const frame = document.createElement("iframe");
     frame.title = "Apple Music · " + item.name;
     frame.allow = "autoplay; encrypted-media; storage-access";
-    frame.src = url.href;
+    item.frame = frame;
+    item.loaded = false;
+    item.interacted = false;
+    item.signalSince = undefined;
     songHeader.hidden = true;
-    playerStatus.textContent = "";
+    playerStatus.textContent = "正在载入播放器… / Loading player…";
+    frame.onload = () => {
+      if (current !== item || item.frame !== frame || item.started) return;
+      item.loaded = true;
+      playerStatus.textContent = "点击播放键 / Press play";
+      if (!share) clearTimeout(loadTimer);
+    };
+    clearTimeout(loadTimer);
+    reload.hidden = true;
+    reload.onclick = () => {
+      if (current === item) mountEmbed(item);
+    };
+    loadTimer = setTimeout(() => {
+      if (current === item && item.frame === frame && !item.started) reload.hidden = false;
+    }, 12000);
+    frame.src = url.href;
     playerSlot.replaceChildren(frame);
   }
 
@@ -243,7 +272,8 @@ export function mountAppleMusic(share) {
     let heardPlayback = false;
     const stateChanged = () => {
       if (current !== item) return;
-      if (player.isPlaying) {
+      if (player.isPlaying && item.queueReady) {
+        item.nativePlaying = true;
         heardPlayback = true;
         if (!share && !playerView.hidden) closePanel();
       }
@@ -266,6 +296,7 @@ export function mountAppleMusic(share) {
           if (current !== item) return;
           await player.setQueue({ song: item.id });
           if (current !== item) return;
+          item.queueReady = true;
           try {
             const volumeControl = "volume" in player ? player : player.player;
             if (volumeControl && "volume" in volumeControl) volumeControl.volume = CONFIG.musicVolume;
@@ -273,6 +304,7 @@ export function mountAppleMusic(share) {
             console.warn("Could not set Apple Music volume", error);
           }
           await player.play();
+          stateChanged();
         });
         playbackTask = action;
         await action;
@@ -291,6 +323,28 @@ export function mountAppleMusic(share) {
     }
   }
 
+  // Shared tab audio also includes the artwork and the previous song's tail.
+  // A level alone cannot tell us that this particular player has been used.
+  function confirmPlayback(item, db) {
+    if (item !== current || item.started) return false;
+    if (item.loaded && root.activeElement === item.frame) item.interacted = true;
+    if (!item.nativePlaying && !item.interacted) return false;
+    if (db <= -80) {
+      item.signalSince = undefined;
+      return false;
+    }
+    const now = performance.now();
+    item.signalSince ??= now;
+    if (now - item.signalSince < 600) return false;
+
+    item.started = true;
+    clearTimeout(loadTimer);
+    reload.hidden = true;
+    playerStatus.textContent = "";
+    if (!playerView.hidden && !panel.hidden) closePanel();
+    return true;
+  }
+
   async function start(item) {
     playerSlot.replaceChildren();
     songHeader.hidden = false;
@@ -301,7 +355,7 @@ export function mountAppleMusic(share) {
       await share?.connect();
       await playbackTask.catch(() => {});
       if (current !== item) return;
-      if (share) await share.play();
+      if (share) await share.play(db => confirmPlayback(item, db));
       if (current !== item) return;
       if (hasMusicKit) {
         try {
@@ -329,9 +383,11 @@ export function mountAppleMusic(share) {
       url: track.trackViewUrl,
     };
     current = item;
-    musicHeard = false;
+    share?.select?.();
+    clearTimeout(searchTimer);
+    request?.abort();
+    request = undefined;
     songLine.textContent = item.name + " · " + item.artist;
-    updateControls();
     showView(playerView);
     void start(item);
   }
@@ -398,12 +454,17 @@ export function mountAppleMusic(share) {
   }
 
   open.onclick = () => {
-    if (!panel.hidden) {
+    if (!panel.hidden && !search.hidden) {
       dismiss();
       return;
     }
     showView(search);
     if (input.value.trim() && !results.children.length) void searchCatalog();
+  };
+  togglePlayer.onclick = () => {
+    if (!current) return;
+    if (!panel.hidden && !playerView.hidden) dismiss();
+    else showView(playerView);
   };
   end.onclick = () => {
     endSong();
@@ -429,12 +490,6 @@ export function mountAppleMusic(share) {
   updateControls();
   return {
     stopSong,
-    heard() {
-      if (!current || musicHeard) return;
-      musicHeard = true;
-      updateControls();
-      if (!playerView.hidden && !panel.hidden) closePanel();
-    },
     disconnected() {
       const showNotice = Boolean(current);
       stopSong();

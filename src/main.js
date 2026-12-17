@@ -96,9 +96,12 @@ const applePicker = mountAppleMusic({
     }).finally(() => { connecting = undefined; });
     return connecting;
   },
-  async play() {
+  select() {
+    clearTimeout(musicTimeout);
+  },
+  async play(confirmPlayback) {
     if (!this.connected()) throw Error("请重新共享标签页音频。");
-    const ready = await begin(undefined, undefined, true, sharedSession.clone());
+    const ready = await begin(undefined, undefined, true, sharedSession.clone(), confirmPlayback);
     if (!ready) throw Error("作品未收到歌曲音轨，请重新连接。");
   },
   finish: finishMusic,
@@ -455,10 +458,13 @@ function finishMusic(){
   if(resumeMic){begin(undefined, returnDevice);return;}
   ++generation; musicInput=false;onEnd();
 }
-async function begin(recording, deviceId, music = false, sharedStream) {
+async function begin(recording, deviceId, music = false, sharedStream, confirmPlayback) {
   clearTimeout(musicTimeout);
   const returningToMic = !music && !recording && musicInput;
-  const keepScene = music ? Boolean(capture?.microphone || musicInput) : returningToMic;
+  // End can be followed by another selection before getUserMedia resolves.
+  // Keep that selection and the original microphone through the handoff.
+  const awaitingMic = Boolean(sharedStream && !capture && resumeMic);
+  const keepScene = music ? Boolean(capture?.microphone || musicInput || awaitingMic) : returningToMic;
   quietSpeechRounds = 0;
   idleSample = 0;
   wakeNeedsRound = false;
@@ -473,7 +479,7 @@ async function begin(recording, deviceId, music = false, sharedStream) {
   const epoch=++generation;
   const previousShare=sharingTab;sharingTab=!!sharedStream;
   let musicStarted = false;
-  if (music && !previousShare) {
+  if (music && !previousShare && !awaitingMic) {
     resumeMic = !!capture?.microphone;
     returnDevice = capture?.microphone?.deviceId;
   }
@@ -579,10 +585,9 @@ async function begin(recording, deviceId, music = false, sharedStream) {
       onLevel: db => {
         if (epoch !== generation) return;
         onLevel(db);
-        if (music && !musicStarted && db > -80) {
+        if (music && !musicStarted && (sharedStream ? confirmPlayback(db) : db > -80)) {
           musicStarted = true;
           startMusicTimer(epoch);
-          if (sharedStream) applePicker.heard();
         }
       },
       onSamples: (batch, sampleRate) => {
