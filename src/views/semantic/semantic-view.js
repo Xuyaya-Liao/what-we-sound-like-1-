@@ -85,10 +85,10 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
       if (associations.size > 4) associations.delete(associations.keys().next().value);
     }
   }
-  function applyImage(image) {
+  function applyImage(image, picture) {
     state.mismatch = image.mismatch;
     if (image.soundCategory) overlay.setSoundCategory(image.soundCategory);
-    const from = overlay.addRound(image.analysis, image.file, image.imageRound);
+    const from = overlay.addRound(image.analysis, picture.canvas, image.imageRound);
     origin = [from.x, from.y];
     shownImageRound = image.imageRound;
     const association = associations.get(shownImageRound);
@@ -188,11 +188,11 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
       if (!pictureRequest) void loadNextPicture();
     };
 
-    async function loadNextPicture() {
+    async function loadNextPicture(retry = true) {
       const image = nextImage;
       nextImage = undefined;
       if (current && image.file === shownFile) {
-        applyImage(image);
+        applyImage(image, current.picture);
         return;
       }
       const request = new AbortController();
@@ -207,7 +207,7 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
         ]);
         if (pictureRequest !== request) return;
         shrink(picture);
-        applyImage(image);
+        applyImage(image, picture);
         shownFile = image.file;
 
         // Finish one download before taking the latest queued picture. Otherwise
@@ -220,13 +220,15 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
         transitionSince = p.millis();
         spreadFrom = origin;
       } catch (error) {
-        if (!request.signal.aborted) console.error(`Could not load ${image.file}:`, error);
+        if (request.signal.aborted) return;
+        if (retry && !nextImage) nextImage = image;
+        else console.error(`Could not load ${image.file}:`, error);
       } finally {
         clearTimeout(timeout);
         request.abort();
         if (pictureRequest === request) {
           pictureRequest = undefined;
-          if (nextImage) void loadNextPicture();
+          if (nextImage) void loadNextPicture(nextImage !== image);
         }
       }
     }
@@ -251,18 +253,42 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
       }
     }
 
-    // "async": setup waits for the shader files to load before draw() starts
-    p.setup = async () => {
+    // Context loss invalidates all GPU handles. Keep the decoded pictures and
+    // transition state, rebuilding only the renderer and shader.
+    async function createSurface() {
+      imageShader = undefined;
       const renderer = p.createCanvas(photoWidth(), container.clientHeight, p.WEBGL);
-      photoCanvas = renderer.canvas;
+      const canvas = renderer.canvas;
+      photoCanvas = canvas;
+      canvas.addEventListener("webglcontextlost", event => {
+        event.preventDefault();
+        if (canvas !== photoCanvas) return;
+        imageShader = undefined;
+        setTimeout(recoverSurface, 250);
+      }, { once: true });
       if (pixelSeam) photoCanvas.classList.add("seam-photo");
       positionPhoto();
       p.pixelDensity(CONFIG.visuals.pixelDensity);
       p.noStroke();
-      imageShader = await p.loadShader(
+      const shader = await p.loadShader(
         new URL("./shaders/image.vert", import.meta.url).href,
         new URL("./shaders/image.frag", import.meta.url).href,
       );
+      if (canvas === photoCanvas) imageShader = shader;
+    }
+
+    async function recoverSurface() {
+      try {
+        await createSurface();
+        p.loop();
+      } catch (error) {
+        console.warn("Photo renderer recovery failed; retrying.", error);
+        setTimeout(recoverSurface, 3000);
+      }
+    }
+
+    p.setup = async () => {
+      await createSurface();
       // Follow the container's size (the whole window, or half of it with ?view=both)
       new ResizeObserver(() => {
         p.resizeCanvas(photoWidth(), container.clientHeight, true);
@@ -272,7 +298,10 @@ export function createSemanticView(container, bus, { onFirstMessage, pixelSeam =
     };
 
     p.draw = () => {
-      if (!imageShader) return;
+      if (!imageShader) {
+        overlay.draw(performance.now());
+        return;
+      }
       const settings = CONFIG.visuals;
       const now = p.millis();
       const seconds = Math.min(0.1, (now - lastFrame) / 1000); // since the last frame

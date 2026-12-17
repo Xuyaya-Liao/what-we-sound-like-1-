@@ -55,8 +55,17 @@ self.onmessage = async ({ data }) => {
     let result = {};
     if (data.type === "embed") {
       const started = performance.now();
-      const output = await network(await processor(data.samples));
-      result = { vector: unitVector(output.audio_embeds.data), ms: Math.round(performance.now() - started) };
+      const inputs = await processor(data.samples);
+      let output;
+      try {
+        output = await network(inputs);
+        const vector = unitVector(output.audio_embeds.data);
+        if (!vector.every(Number.isFinite)) throw Error("Invalid audio embedding");
+        result = { vector, ms: Math.round(performance.now() - started) };
+      } finally {
+        for (const tensor of Object.values(inputs)) tensor?.dispose?.();
+        for (const tensor of Object.values(output ?? {})) tensor?.dispose?.();
+      }
     }
     self.postMessage({ id: data.id, result });
   } catch (error) {

@@ -10,6 +10,13 @@ class NatureTexture extends AudioWorkletProcessor {
 
   constructor() {
     super();
+    this.stopped = false;
+    this.port.onmessage = ({ data }) => {
+      if (data === "stop") {
+        this.stopped = true;
+        this.port.close();
+      }
+    };
     this.rings = [new Float32Array(Math.ceil(sampleRate * 0.3)), new Float32Array(Math.ceil(sampleRate * 0.3))];
     this.write = 0;
     this.samplesSeen = 0;
@@ -21,6 +28,7 @@ class NatureTexture extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs, parameters) {
+    if (this.stopped) return false;
     const input = inputs[0];
     const output = outputs[0];
     const target = parameters.mismatch[0];

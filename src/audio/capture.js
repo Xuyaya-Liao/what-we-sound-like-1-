@@ -67,52 +67,86 @@ export async function startCapture({ context, recording, sharedStream, music = f
   let player;
   let label;
   let microphone; // details about the microphone in use, for the debug panel
-  let sharedSource, sharedEnded, musicGain;
-  if (sharedStream) {
-    stream=sharedStream;
-    const track=stream.getAudioTracks().find(t=>t.readyState==="live");
-    if(!track)throw Error("Shared audio ended.");
-    sharedSource=context.createMediaStreamSource(new MediaStream([track]));
-    sharedSource.connect(collector);
-    if (track.getSettings().suppressLocalAudioPlayback === true) {
-      musicGain = context.createGain();
-      musicGain.gain.value = CONFIG.musicVolume;
-      sharedSource.connect(musicGain).connect(context.destination);
-    }
-    label="Shared tab: "+track.label;
-    sharedEnded=()=>onEnd?.();
-    for(const t of stream.getTracks())t.addEventListener("ended",sharedEnded,{once:true});
-  } else if (recording) {
-    // A recording: decode it, play it into the collector AND to the speakers,
-    // so you can hear what is being analysed.
-    const bytes = typeof recording === "string"
-      ? await (await fetch(recording)).arrayBuffer()
-      : await recording.arrayBuffer();
-    player = context.createBufferSource();
-    player.buffer = await context.decodeAudioData(bytes);
-    player.loop = loop; // when looping, it never ends (onended below is never called)
-    player.connect(collector);
-    musicGain = context.createGain();
-    musicGain.gain.value = music ? CONFIG.musicVolume : 1;
-    player.connect(musicGain).connect(context.destination);
-    player.onended = () => {
-      flush(); // hand over the last, shorter piece too
-      onEnd?.();
-    };
-    player.start();
-    label = `Recording: ${typeof recording === "string" ? recording : recording.name}${loop ? " (looping)" : ""}`;
-  } else {
-    // The microphone: the browser asks the visitor for permission here.
-    // "exact" means: this device or nothing (rather than silently falling back to another one).
-    const audio = deviceId ? { ...CONFIG.microphone, deviceId: { exact: deviceId } } : CONFIG.microphone;
-    stream = await navigator.mediaDevices.getUserMedia({ audio });
-    context.createMediaStreamSource(stream).connect(collector);
+  let inputSource, sharedEnded, musicGain;
+  let stopped = false;
 
-    // The "track" is the microphone's audio inside the stream. It knows the device name,
-    // and whether the system has muted it (e.g. a mute key, or another app holding the mic).
-    const track = stream.getAudioTracks()[0];
-    microphone = { track, deviceId: track.getSettings().deviceId };
-    label = `Microphone: ${track.label || "unknown device"}${track.muted ? " (muted by the system)" : ""}`;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    if (sharedEnded) {
+      for (const track of stream.getTracks()) track.removeEventListener("ended", sharedEnded);
+    }
+    if (player) {
+      player.onended = null;
+      try { player.stop(); } catch { /* decoding failed before start */ }
+      player.disconnect();
+    }
+    inputSource?.disconnect();
+    musicGain?.disconnect();
+    stream?.getTracks().forEach(track => track.stop());
+    collector.port.onmessage = null;
+    collector.port.postMessage("stop");
+    collector.port.close();
+    collector.disconnect();
+    mute.disconnect();
+  }
+
+  async function connectInput() {
+    if (sharedStream) {
+      stream=sharedStream;
+      const track=stream.getAudioTracks().find(t=>t.readyState==="live");
+      if(!track)throw Error("Shared audio ended.");
+      inputSource=context.createMediaStreamSource(new MediaStream([track]));
+      inputSource.connect(collector);
+      if (track.getSettings().suppressLocalAudioPlayback === true) {
+        musicGain = context.createGain();
+        musicGain.gain.value = CONFIG.musicVolume;
+        inputSource.connect(musicGain).connect(context.destination);
+      }
+      label="Shared tab: "+track.label;
+      sharedEnded=()=>onEnd?.();
+      for(const t of stream.getTracks())t.addEventListener("ended",sharedEnded,{once:true});
+    } else if (recording) {
+      // A recording: decode it, play it into the collector AND to the speakers,
+      // so you can hear what is being analysed.
+      const bytes = typeof recording === "string"
+        ? await (await fetch(recording)).arrayBuffer()
+        : await recording.arrayBuffer();
+      player = context.createBufferSource();
+      player.buffer = await context.decodeAudioData(bytes);
+      player.loop = loop; // when looping, it never ends (onended below is never called)
+      player.connect(collector);
+      musicGain = context.createGain();
+      musicGain.gain.value = music ? CONFIG.musicVolume : 1;
+      player.connect(musicGain).connect(context.destination);
+      player.onended = () => {
+        flush(); // hand over the last, shorter piece too
+        stop();
+        onEnd?.();
+      };
+      player.start();
+      label = `Recording: ${typeof recording === "string" ? recording : recording.name}${loop ? " (looping)" : ""}`;
+    } else {
+      // The microphone: the browser asks the visitor for permission here.
+      // "exact" means: this device or nothing (rather than silently falling back to another one).
+      const audio = deviceId ? { ...CONFIG.microphone, deviceId: { exact: deviceId } } : CONFIG.microphone;
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+      inputSource = context.createMediaStreamSource(stream);
+      inputSource.connect(collector);
+
+      // The "track" is the microphone's audio inside the stream. It knows the device name,
+      // and whether the system has muted it (e.g. a mute key, or another app holding the mic).
+      const track = stream.getAudioTracks()[0];
+      microphone = { track, deviceId: track.getSettings().deviceId };
+      label = `Microphone: ${track.label || "unknown device"}${track.muted ? " (muted by the system)" : ""}`;
+    }
+  }
+
+  try {
+    await connectInput();
+  } catch (error) {
+    stop();
+    throw error;
   }
 
   // ---- Cut the batches into rounds (segmenter.js): every 5 s, or earlier at a pause ----
@@ -143,16 +177,6 @@ export async function startCapture({ context, recording, sharedStream, music = f
     sampleRate: context.sampleRate,
     requestSpeechCut: () => segmenter.requestSpeechCut(),
     // Stops this input. The shared AudioContext keeps running (the nature sound goes on).
-    stop() {
-      if(sharedEnded)for(const t of stream.getTracks())t.removeEventListener("ended",sharedEnded);
-      sharedSource?.disconnect();
-      musicGain?.disconnect();
-      mute.disconnect();
-      if (player) player.onended = null;
-      player?.stop();
-      stream?.getTracks().forEach((track) => track.stop()); // turns the mic light off
-      collector.port.onmessage = null;
-      collector.disconnect();
-    },
+    stop,
   };
 }

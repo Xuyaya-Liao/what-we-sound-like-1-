@@ -102,9 +102,20 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
     overlap = carryOver;
   }
 
+  // A stalled decoder must not turn the live stream into playback of old audio.
+  // Only catch up when the original window has already left the retained buffer.
+  function catchUp() {
+    if (windowStart >= total - keepAudio) return;
+    const start = total - maxWindow;
+    newWindow(start);
+    lastPassEnd = start;
+    lastPassVoiceEnd = start;
+  }
+
   // Should a pass start now? kind: "step" (mid-sentence) or "final" (after a pause)
   function nextPass() {
     if (running || flushing) return;
+    catchUp();
     if (speechBetween(windowStart, total) < minSpeech) {
       // Nothing said yet: keep the window from filling up with silence
       const earliestUseful = Math.min(total, lastLoudEnd) - length(0.5);
@@ -127,9 +138,9 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
 
   // Whisper hears the window up to now. "step": settle what two passes agree on.
   // "final" (a pause) and "flush" (the end of a round): settle everything.
-  function pass(kind) {
+  function pass(kind, through = total) {
     const start = windowStart;
-    const end = Math.min(total, lastLoudEnd + length(0.20), start + maxWindow);
+    const end = Math.min(through, lastLoudEnd + length(0.20), start + maxWindow);
     const capped = end < lastLoudEnd;
     const ticket = generation;
     lastPassEnd = end;
@@ -140,7 +151,7 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
       let heard;
       try {
         heard = await transcribe(samples, ({ text, language }) => {
-          if (ticket !== generation || !onDraft || !text) return;
+          if (ticket !== generation || total - end > maxWindow || !onDraft || !text) return;
           onDraft(draftTail(wordsForWindow(text, language)), language, end);
         });
       } catch (error) {
@@ -148,6 +159,10 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
         heard = { text: "", language: "", ms: 0 };
       }
       if (ticket !== generation) return; // reset() meanwhile
+      if (total - end > maxWindow) {
+        newWindow(total - maxWindow);
+        return;
+      }
       onPass?.({ ...heard, seconds, kind });
       // A round ending mid-sentence: the last word may be cut in half, so it waits for
       // the next window, which hears it again whole
@@ -222,7 +237,7 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
       chunks.push({ start: total, data: batch, loud });
       total += batch.length;
       if (loud) lastLoudEnd = total;
-      const oldest = Math.min(windowStart, total - keepAudio);
+      const oldest = total - keepAudio;
       while (chunks.length && chunks[0].start + chunks[0].data.length <= oldest) chunks.shift();
       nextPass();
       return loud;
@@ -233,15 +248,34 @@ export function createSpeechStream({ sampleRate, quietDb, settings, transcribe, 
     // false when the time ran out with speech still being heard (it then settles later
     // and belongs to the next round).
     flush(maxWaitMs) {
+      // Do not let a running pass move this round's boundary while we wait.
+      // Words ending beyond that boundary would be deferred an entire round.
+      const through = total;
+      const voiceEnd = lastLoudEnd;
+      const deadline = performance.now() + maxWaitMs;
+      const ticket = generation;
       const done = flushes.then(async () => {
+        if (ticket !== generation || performance.now() >= deadline) return false;
         flushing = true;
-        const deadline = Date.now() + maxWaitMs;
-        const inTime = (promise) =>
-          Promise.race([promise.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())))]);
+        async function inTime(promise) {
+          let timer;
+          try {
+            return await Promise.race([
+              promise.then(() => true),
+              new Promise(resolve => {
+                timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now()));
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
         try {
           if (running && !(await inTime(running))) return false;
-          if (lastLoudEnd > lastPassVoiceEnd && speechBetween(windowStart, total) >= minSpeech) {
-            return await inTime(pass("flush"));
+          if (ticket !== generation || performance.now() >= deadline) return false;
+          catchUp();
+          if (voiceEnd > lastPassVoiceEnd && speechBetween(windowStart, through) >= minSpeech) {
+            return await inTime(pass("flush", through));
           }
           if (latest && settledChars < heardChars.length) {
             // The last pass heard it all: settle the rest (but a word maybe cut in half

@@ -267,11 +267,22 @@ export async function createPlayer(context) {
     playing.add(sound);
     source.onended = () => {
       source.disconnect();
-      sound.texture?.disconnect();
+      releaseTexture(sound);
       gain.disconnect();
       playing.delete(sound);
     };
     return sound;
+  }
+
+  // Disconnecting a node does not retire a processor that keeps returning true.
+  function releaseTexture(sound) {
+    const { texture } = sound;
+    if (!texture) return;
+    sound.texture = undefined;
+    texture.onprocessorerror = null;
+    texture.port.postMessage("stop");
+    texture.port.close();
+    texture.disconnect();
   }
 
   function connectTexture(sound) {
@@ -284,16 +295,16 @@ export async function createPlayer(context) {
         outputChannelCount: [2],
         parameterData: { mismatch: currentMismatch, wet: CONFIG.playback.textureMix },
       });
-      source.connect(texture).connect(gain);
       sound.texture = texture;
+      source.connect(texture).connect(gain);
       texture.onprocessorerror = event => {
         if (!playing.has(sound) || sound.texture !== texture) return;
         source.disconnect(texture);
-        texture.disconnect();
-        sound.texture = undefined;
+        releaseTexture(sound);
         console.warn("Nature texture stopped; continuing without the effect.", event);
       };
     } catch (error) {
+      releaseTexture(sound);
       console.warn("Nature texture could not start; playing without the effect.", error);
     }
   }

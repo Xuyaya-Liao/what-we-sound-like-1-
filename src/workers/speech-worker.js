@@ -125,12 +125,25 @@ async function loadWhisper(tf, choice, progress) {
     }),
   ]);
   try {
-    const inputs = await processor(new Float32Array(CONFIG.speechSampleRate));
-    await whisper.generate({ ...inputs, max_new_tokens: 4 });
+    await generateTokens(whisper, processor, new Float32Array(CONFIG.speechSampleRate), { max_new_tokens: 4 });
   } catch (error) {
     console.warn("Whisper's warm-up run failed (it will just be slower the first time):", error);
   }
   return { processor, tokenizer, whisper };
+}
+
+// Only plain token IDs cross the pass boundary. Release the spectrogram and
+// generated tensor even if generation or conversion fails.
+async function generateTokens(whisper, processor, samples, options) {
+  const inputs = await processor(samples);
+  let output;
+  try {
+    output = await whisper.generate({ ...inputs, ...options });
+    return output.tolist()[0].map(Number);
+  } finally {
+    output?.dispose();
+    for (const tensor of Object.values(inputs)) tensor?.dispose?.();
+  }
 }
 
 // ---- Letting Whisper detect the language ----
@@ -204,7 +217,11 @@ if (task === "transcribe" && CONFIG.speech.simplifiedChinese) {
 // One sentence (or several) → unit vectors, as plain lists of numbers
 async function embedTexts(embed, texts) {
   const output = await embed(texts, { pooling: "mean", normalize: true });
-  return output.tolist();
+  try {
+    return output.tolist();
+  } finally {
+    output.dispose();
+  }
 }
 
 function similarity(a, b) {
@@ -275,7 +292,6 @@ self.onmessage = async ({ data }) => {
 
     if (data.type === "transcribe") {
       const started = performance.now();
-      const inputs = await models.processor(data.samples);
       let draft = "";
       let languageToken;
       let lastPartialAt = -Infinity;
@@ -295,14 +311,12 @@ self.onmessage = async ({ data }) => {
           self.postMessage({ id: data.id, type: "partial", result: { text, language } });
         },
       });
-      const output = await models.whisper.generate({
-        ...inputs,
+      const tokens = await generateTokens(models.whisper, models.processor, data.samples, {
         streamer,
         decoder_input_ids: [models.start.startToken], // start with <|startoftranscript|> only…
         logits_processor: models.start.processors(data.languages), // …and let Whisper choose the language (see above)
         max_new_tokens: 96,
       });
-      const tokens = output.tolist()[0].map(Number);
       const language = models.start.languageOf(tokens);
       let text = models.tokenizer.decode(tokens, { skip_special_tokens: true }).trim();
       if (language === "zh") text = convertChinese(text);

@@ -193,6 +193,7 @@ let match = () => 0.5;
 let matchCategories = [];
 
 let audioContext; // the browser's sound engine, shared by input and playback (created on Begin)
+let playerPromise;
 let player; // plays the nature sounds
 let capture; // the running input, once started
 let silentRounds = 0; // microphone rounds in a row with no signal at all
@@ -357,9 +358,12 @@ const testRecording = new URLSearchParams(location.search).get("input");
 showModels();
 
 const soundModelURL = new URL("./workers/sound-worker.js", import.meta.url);
-let soundModel = createWorkerClient(soundModelURL, { onProgress });
+const soundModel = createWorkerClient(soundModelURL, {
+  onProgress, timeoutMs: 8000,
+  onRecovered: () => modelReady("CLAP"),
+});
 soundModel
-  .call("load")
+  .initialize("load")
   .then(() => (modelState.CLAP = "ready"))
   .catch((error) => {
     modelState.CLAP = `failed: ${error.message}`;
@@ -367,10 +371,19 @@ soundModel
   })
   .finally(showModels);
 
-const speechModel = createWorkerClient(new URL("./workers/speech-worker.js?task=transcribe", import.meta.url), { onProgress });
-const textModel = createWorkerClient(new URL("./workers/speech-worker.js?task=embed", import.meta.url), { onProgress });
+function modelReady(name, details = "") {
+  modelState[name] = details ? `ready (${details})` : "ready";
+  showModels();
+}
+
+const speechModel = createWorkerClient(new URL("./workers/speech-worker.js?task=transcribe", import.meta.url), {
+  onProgress, onRecovered: ({ whisper }) => modelReady("Whisper", whisper),
+});
+const textModel = createWorkerClient(new URL("./workers/speech-worker.js?task=embed", import.meta.url), {
+  onProgress, timeoutMs: 5000, onRecovered: () => modelReady("Text model"),
+});
 speechModel
-  .call("load")
+  .initialize("load")
   .then(({ whisper }) => (modelState.Whisper = `ready (${whisper})`)) // e.g. "ready (small · GPU)"
   .catch((error) => {
     modelState.Whisper = `failed: ${error.message}`;
@@ -396,7 +409,7 @@ try {
   // (The worker waits for its models to load before it starts on this.)
   const soundCategories = await loadSoundCategories();
   textModel
-    .call("labels", { labels: library.labels, soundCategories })
+    .initialize("labels", { labels: library.labels, soundCategories })
     .then(({ matchMatrix }) => {
       modelState["Text model"] = "ready";
       match = createMatchLookup(matchMatrix);
@@ -440,7 +453,7 @@ function finishMusic(){
   clearTimeout(musicTimeout);
   if (sharingTab) applePicker.stopSong();
   if(resumeMic){begin(undefined, returnDevice);return;}
-  ++generation; musicInput=false;speech=undefined;capture?.stop();onEnd();
+  ++generation; musicInput=false;onEnd();
 }
 async function begin(recording, deviceId, music = false, sharedStream) {
   clearTimeout(musicTimeout);
@@ -468,6 +481,8 @@ async function begin(recording, deviceId, music = false, sharedStream) {
   // Keep the current nature sound while a new song starts and is first analysed.
   if (!music || !keepScene) player?.stop();
   if (!keepScene) applePicker.show(false);
+  speech?.reset();
+  speech = undefined;
   capture?.stop(); capture=undefined; // stop whatever input was running before
   // Record everything the screens are shown from the first Begin on, for the debug
   // panel's Replay button. The match table was published before, so it goes first.
@@ -496,10 +511,22 @@ async function begin(recording, deviceId, music = false, sharedStream) {
   audioContext ??= createAudioContext();
   try {
     await audioContext.resume();
+    if (epoch !== generation) {
+      sharedStream?.getTracks().forEach(track => track.stop());
+      return;
+    }
     soundChooser?.reset(); // a new visitor: start again from the reference voice
     stats.reset();
     showStats();
-    player ??= await createPlayer(audioContext);
+    playerPromise ??= createPlayer(audioContext).catch(error => {
+      playerPromise = undefined;
+      throw error;
+    });
+    player = await playerPromise;
+    if (epoch !== generation) {
+      sharedStream?.getTracks().forEach(track => track.stop());
+      return;
+    }
     player.setMismatch(live.mismatch);
     const loop = new URLSearchParams(location.search).has("loop");
     // Whisper listens to every batch as it comes in (a new input starts from nothing).
@@ -508,7 +535,7 @@ async function begin(recording, deviceId, music = false, sharedStream) {
       sampleRate: audioContext.sampleRate,
       quietDb: CONFIG.speech.stream.quietDb,
       settings: CONFIG.speech.stream,
-      transcribe: whisper,
+      transcribe: (samples, onPartial) => queueWhisper(samples, onPartial, epoch),
       onWords: (words, language, endSample) => {
         if (epoch === generation && stream === speech && endSample > idleSample) wordsSettled(words, language, endSample);
       },
@@ -721,17 +748,23 @@ async function onSegment(segment,epoch=generation,music=false) {
   wakeScene();
   newestSpeechRound = Math.max(newestSpeechRound, segment.index);
   const stillLatest = () => isCurrent() && segment.index === newestSpeechRound;
-  const result = wakeSound ? undefined : within(segment.quiet ? prepareSound(sound, round, { isCurrent }) : embedding, 2200);
-  await understand(text, round, cutAt, {
-    language,
-    fromStream: true,
-    stillLatest,
-    beforeImage: async () => {
-      if (wakeSound) return wakeSound;
-      const prepared = await result;
-      if (prepared && stillLatest()) await playSound(prepared, round, cutAt, stillLatest);
-    },
-  });
+  // Preserve the usual synchronized reveal, but let a ready sound through
+  // independently if text inference stalls. Never play a match twice.
+  const prepared = segment.quiet && !wakeSound ? prepareSound(sound, round, { isCurrent }) : embedding;
+  let playback = wakeSound;
+  function playMatch() {
+    playback ??= prepared.then(result => {
+      if (result && stillLatest()) return playSound(result, round, cutAt, stillLatest);
+    });
+    return playback;
+  }
+  const fallback = setTimeout(playMatch, 650);
+  try {
+    await understand(text, round, cutAt, { language, fromStream: true, stillLatest, beforeImage: playMatch });
+  } finally {
+    clearTimeout(fallback);
+    if (stillLatest()) void playMatch();
+  }
 }
 
 function within(promise, ms) {
@@ -782,6 +815,17 @@ async function wordsOfRound(round, segment, epoch, revision) {
 
 // Whisper, as the stream calls it: the window's samples (at the input's rate) → text.
 // Only the expected languages; "" when nothing real was said (transcript.js).
+// Input switches may overlap a previous pass. Never run two decoders on one session.
+let whisperQueue = Promise.resolve();
+function queueWhisper(samples, onPartial, epoch) {
+  const pass = whisperQueue.then(() => {
+    if (epoch !== generation) return;
+    return whisper(samples, onPartial);
+  });
+  whisperQueue = pass.catch(() => {});
+  return pass;
+}
+
 async function whisper(samples, onPartial) {
   const speechSamples = await resample(samples, audioContext.sampleRate, CONFIG.speechSampleRate);
   const languages = CONFIG.semanticScreen.ringLanguages;
@@ -934,19 +978,13 @@ async function prepareSound(samples, round, { isCurrent, waitForTurn = false }) 
 }
 
 async function inferSound(samples, round, isCurrent) {
-  let result = await within(soundModel.call("embed", { samples }), 8000);
-  if (!result) {
-    round.note("CLAP timed out; restarting the worker");
-    soundModel.close();
-    soundModel = createWorkerClient(soundModelURL, { onProgress });
+  let result;
+  try {
+    result = await soundModel.call("embed", { samples });
+  } catch (error) {
     if (!isCurrent()) return;
-
-    result = await within(soundModel.call("embed", { samples }), 18000);
-    if (!result) {
-      soundModel.close();
-      soundModel = createWorkerClient(soundModelURL, { onProgress });
-      throw Error("CLAP did not respond after restarting");
-    }
+    round.note(`CLAP failed (${error.message}); retrying on a fresh worker`);
+    result = await soundModel.call("embed", { samples });
   }
   if (modelState.CLAP !== "ready") {
     modelState.CLAP = "ready";
@@ -1195,6 +1233,10 @@ function checkForNoSignal(segment) {
 
 // When a recording finishes, fade the nature sound out and bring the start screen back.
 function onEnd() {
+  speech?.reset();
+  speech = undefined;
+  capture?.stop();
+  capture = undefined;
   clearTimeout(speechMeaningTimer);
   speechMeaningTimer = undefined;
   pendingSpeechMeaning = undefined;
